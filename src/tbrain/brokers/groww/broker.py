@@ -32,6 +32,12 @@ def groww_ref(ref: str) -> str:
     return "TB" + hashlib.sha1(ref.encode()).hexdigest()[:16].upper()
 
 
+def _is_not_found(e: Exception) -> bool:
+    """growwapi turns HTTP 404 into GrowwAPINotFoundException (code "404"). For an order-reference lookup that
+    means 'no order with this reference yet' - the normal case for every new order."""
+    return type(e).__name__ == "GrowwAPINotFoundException" or str(getattr(e, "code", "")) == "404"
+
+
 def _payload(r):
     if isinstance(r, dict) and isinstance(r.get("payload"), dict):
         return r["payload"]
@@ -138,11 +144,13 @@ class GrowwBroker:
             api = self.api
             try:                                           # idempotency: did an earlier attempt already reach Groww?
                 prev = _payload(api.get_order_status_by_reference(segment=api.SEGMENT_FNO, order_reference_id=gref))
-            except Exception as e:  # noqa: BLE001 - growwapi raises a generic error for "not found" too; can't
-                # tell that apart from a transient failure by type/message, so treat ANY failure here as
-                # "idempotency unverified" and refuse to place rather than risk a silent duplicate order.
-                raise BrokerError(f"could not verify order reference {gref!r} before placing: "
-                                  f"{type(e).__name__}: {str(e)[:160]}") from None
+            except Exception as e:  # noqa: BLE001
+                if not _is_not_found(e):
+                    # timeout, rate limit, auth, Groww FAILURE reply...: we can't tell whether an earlier attempt
+                    # reached Groww, so refuse rather than risk a duplicate order (the trade is skipped upstream).
+                    raise BrokerError(f"could not verify order reference {gref!r} before placing: "
+                                      f"{type(e).__name__}: {str(e)[:160]}") from None
+                prev = {}                                  # 404 = no order with this reference yet: safe to place
             if prev.get("groww_order_id"):
                 return self._refresh(prev["groww_order_id"], ref, instrument, side, qty, kind, price, trigger, force=True)
             order_type = {"LIMIT": api.ORDER_TYPE_LIMIT, "MARKET": api.ORDER_TYPE_MARKET,

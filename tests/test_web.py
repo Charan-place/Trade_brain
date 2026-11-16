@@ -134,6 +134,20 @@ def test_admin_can_approve_and_deny_via_query_param_post():
     assert db.access.find_one({"_id": "y@gmail.com"})["status"] == "denied"
 
 
+def test_admin_buttons_work_like_a_real_browser_click():
+    """The admin page's forms post the token as a hidden field in the body; that is what a real click sends."""
+    c, s, db, *_ = _client()
+    c.get("/login")
+    db.access.insert_one({"_id": "y@gmail.com", "status": "pending"})
+    tok = _csrf(c)
+    c.post("/admin/access/approve?email=y@gmail.com", data={"csrf": tok}, follow_redirects=False)
+    assert db.access.find_one({"_id": "y@gmail.com"})["status"] == "approved"
+    c.post("/admin/access/deny?email=y@gmail.com", data={"csrf": tok}, follow_redirects=False)
+    assert db.access.find_one({"_id": "y@gmail.com"})["status"] == "denied"
+    c.post("/admin/access/approve?email=y@gmail.com", data={"csrf": "forged"}, follow_redirects=False)
+    assert db.access.find_one({"_id": "y@gmail.com"})["status"] == "denied"      # forged body token refused
+
+
 def test_admin_approve_without_a_valid_csrf_token_is_refused():
     c, s, db, *_ = _client()
     c.get("/login")

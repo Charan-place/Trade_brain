@@ -411,6 +411,18 @@ def create_app(s, *, state_source=None, db=None, tokens=None, oauth=None, on_ups
             request.session["csrf"] = tok
         return tok
 
+    async def form_csrf(request: Request, fallback: str = "") -> str:
+        """The admin buttons send the token as a hidden form field (request body), not in the URL."""
+        # Parsed by hand: request.form() needs python-multipart, which this app does not install.
+        from urllib.parse import parse_qs
+        tok = None
+        if (request.headers.get("content-type") or "").startswith("application/x-www-form-urlencoded"):
+            try:
+                tok = (parse_qs((await request.body()).decode("utf-8", "replace")).get("csrf") or [None])[0]
+            except Exception:  # noqa: BLE001 - malformed body: treat as no token
+                tok = None
+        return tok or fallback
+
     def csrf_ok(request: Request, token: str) -> bool:
         expected = request.session.get("csrf")
         return bool(expected) and secrets.compare_digest(token or "", expected)
@@ -444,7 +456,7 @@ def create_app(s, *, state_source=None, db=None, tokens=None, oauth=None, on_ups
     @app.post("/admin/access/approve")
     async def admin_approve(request: Request, email: str = "", csrf: str = ""):
         u, err = _owner_redirect(request)
-        if err or db is None or not csrf_ok(request, csrf):
+        if err or db is None or not csrf_ok(request, await form_csrf(request, csrf)):
             return err or RedirectResponse("/", status_code=303)
         email = email.lower()
         if email:
@@ -454,7 +466,7 @@ def create_app(s, *, state_source=None, db=None, tokens=None, oauth=None, on_ups
     @app.post("/admin/access/deny")
     async def admin_deny(request: Request, email: str = "", csrf: str = ""):
         u, err = _owner_redirect(request)
-        if err or db is None or not csrf_ok(request, csrf):
+        if err or db is None or not csrf_ok(request, await form_csrf(request, csrf)):
             return err or RedirectResponse("/", status_code=303)
         email = email.lower()
         if email:
