@@ -90,6 +90,10 @@ class EngineConfig:
     vol_spike_k: float = 1.3          # current atr_1m / trailing median ATR >= this -> "spiking"
     vol_spike_sl_floor_mult: float = 0.6   # breakout SL floor in spike regime (vs the normal 0.8 x ATR)
     vol_spike_min_score_bonus: int = 1     # extra clue required (on top of min_score) while the regime is spiking
+    # ---- research baseline (never set live): replace the breakout trigger + clues with a seeded coin flip so every
+    # other gate, stop, target, exit and cost stays identical. A strategy has an edge only if it beats this. ----
+    random_baseline_seed: int | None = None
+    random_baseline_prob: float = 0.01     # chance per 1-min bar per index that the coin flip fires
     # ---- shadows ----
     shadows: bool = True
     range_fade_shadow: bool = True
@@ -356,6 +360,17 @@ class SignalEngine:
                                          f"(move {_fmt(mv, 1)} pts, need {'+' if d > 0 else '-'}{_fmt(need, 1)})"})
             sides[name] = {"dir": d, "score": score, "max": len(conds), "conditions": conds, "trigger": trigger,
                            "required": required, "required_ok": all(r["ok"] for r in required)}
+
+        if cfg.random_baseline_seed is not None:
+            import random
+            rng = random.Random(f"{cfg.random_baseline_seed}|{und}|{cur_bar_id}")      # same bar -> same draw
+            fire = cur_bar_id is not None and rng.random() < cfg.random_baseline_prob
+            pick = rng.choice((1, -1))
+            for s_ in sides.values():
+                on = fire and s_["dir"] == pick
+                s_["trigger"] = "random baseline entry (no signal)" if on else None
+                s_["score"] = s_["max"] if on else 0
+                s_["required"], s_["required_ok"] = [], True
 
         out = {"evaluated_at": now.isoformat(), "gates": gates, "sides": sides, "min_score": cfg.min_score,
                "atr_1m": atr, "hh10": hh, "ll10": ll, "blocked": None, "regime": regime,

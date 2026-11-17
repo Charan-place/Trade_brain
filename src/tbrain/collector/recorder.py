@@ -197,6 +197,12 @@ class Recorder:
             from tbrain.storage.mongo import open_sink
             self.sink = open_sink(self.s, log=self.log)
             if self.sink:
+                try:
+                    snap = self.s.data_dir / "instruments" / f"contracts_{today.isoformat()}.json"
+                    if snap.exists() and self.sink.archive_contracts(today.isoformat(), snap.read_text()):
+                        self.log(f"[mongo] contract snapshot for {today} backed up")
+                except Exception as e:  # noqa: BLE001 - a backup must never stop recording
+                    self.log(f"[mongo] contract snapshot backup skipped: {type(e).__name__}")
                 archived = engine.archive_history()
                 for day, comparison in archived:
                     self.sink.on_mode_comparison(day, comparison)

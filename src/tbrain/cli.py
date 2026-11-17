@@ -147,6 +147,41 @@ def cmd_backtest(s: Settings, a) -> int:
     return 0
 
 
+def cmd_readiness(s: Settings, a) -> int:
+    from tbrain.backtest.validate import format_readiness, readiness
+    print(format_readiness(readiness(s.data_dir)))
+    if a.restore:
+        from tbrain.storage.mongo import connect, restore_contracts
+        db = connect(s.mongodb_uri, s.mongodb_db)
+        got = restore_contracts(db, s.data_dir)
+        print(f"\nrestored {len(got)} contract snapshot(s) from MongoDB: {', '.join(got) or 'none missing'}")
+    return 0
+
+
+def cmd_baseline(s: Settings, a) -> int:
+    from tbrain.backtest.validate import format_baseline, readiness, run_baseline
+    days = a.days or [r["day"] for r in readiness(s.data_dir) if r["replayable"]]
+    if not days:
+        print("no replayable days (run `tbrain readiness`)")
+        return 1
+    res = run_baseline(s.data_dir, days, seeds=a.seeds, preset_name=a.config, prob=a.prob,
+                       risk_free=s.risk_free, vix_key=s.vix_key, step_s=a.step,
+                       log=(print if a.verbose else (lambda *x: None)))
+    print(format_baseline(res))
+    return 0
+
+
+def cmd_lookahead(s: Settings, a) -> int:
+    from tbrain.backtest.validate import format_lookahead, lookahead_check, readiness
+    days = [a.date] if a.date else [r["day"] for r in readiness(s.data_dir) if r["replayable"]]
+    bad = 0
+    for d in days:
+        r = lookahead_check(s.data_dir, d, cut=a.cut, risk_free=s.risk_free, vix_key=s.vix_key, step_s=a.step)
+        print(format_lookahead(r))
+        bad += not r["ok"]
+    return 1 if bad else 0
+
+
 def cmd_history(s: Settings, a) -> int:
     from datetime import date
     from tbrain.brokers.upstox import auth
@@ -199,6 +234,19 @@ def main(argv: list[str] | None = None) -> int:
     x.add_argument("--config", default="v2.2", choices=list(PRESETS))
     x.add_argument("--compare", action="store_true", help="run all presets")
     x.add_argument("--step", type=float, default=1.0, help="simulated seconds between brain snapshots (live = 0.25)")
+    x = sub.add_parser("readiness", help="which recorded days can be replayed (ticks + chain + contract snapshot)")
+    x.add_argument("--restore", action="store_true", help="re-create missing contract snapshots from MongoDB")
+    x = sub.add_parser("baseline", help="real rules vs random-entry runs on the same days (does the trigger beat luck?)")
+    x.add_argument("--days", nargs="*", default=None, help="YYYY-MM-DD ... (default: every replayable day)")
+    x.add_argument("--seeds", type=int, default=20)
+    x.add_argument("--prob", type=float, default=0.01, help="coin-flip chance per 1-min bar per index")
+    x.add_argument("--config", default="v2.2", choices=list(PRESETS))
+    x.add_argument("--step", type=float, default=1.0)
+    x.add_argument("--verbose", action="store_true")
+    x = sub.add_parser("lookahead", help="replay twice (full vs cut at a time); earlier calls must be identical")
+    x.add_argument("--date", default=None)
+    x.add_argument("--cut", default="12:00")
+    x.add_argument("--step", type=float, default=1.0)
     x = sub.add_parser("ui", help="open the brain UI (live while `record` runs; replays the last probe otherwise)")
     x.add_argument("--port", type=int, default=8765)
     x.add_argument("--demo", action="store_true", help="force replay of the latest probe")
@@ -223,7 +271,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return {"login": cmd_login, "check": cmd_check, "instruments": cmd_instruments, "probe": cmd_probe,
                 "record": cmd_record, "report": cmd_report, "ui": cmd_ui, "review": cmd_review, "backtest": cmd_backtest,
-                "mongo": cmd_mongo, "web": cmd_web, "orderserver": cmd_orderserver, "history": cmd_history}[a.cmd](s, a)
+                "mongo": cmd_mongo, "web": cmd_web, "orderserver": cmd_orderserver, "history": cmd_history,
+                "readiness": cmd_readiness, "baseline": cmd_baseline, "lookahead": cmd_lookahead}[a.cmd](s, a)
     except Exception as e:  # concise errors; no secrets are ever in messages
         print(f"error: {e}", file=sys.stderr)
         return 1

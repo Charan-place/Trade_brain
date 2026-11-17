@@ -260,6 +260,21 @@ class MongoSink:
         except Exception as e:  # noqa: BLE001 - mode archives must never stop recording
             self._err(e)
 
+    def archive_contracts(self, day: str, text: str) -> bool:
+        """Off-box copy of the day's contract snapshot (Upstox only serves the CURRENT instrument master, so a day
+        whose snapshot is lost can never be replayed). Gzipped; idempotent per day; never raises."""
+        try:
+            import gzip
+
+            from bson.binary import Binary
+            self.db.contract_snapshots.replace_one(
+                {"_id": day}, {"_id": day, "gz": Binary(gzip.compress(text.encode())), "bytes": len(text),
+                               "saved_at": datetime.now(timezone.utc)}, upsert=True)
+            return True
+        except Exception as e:  # noqa: BLE001
+            self._err(e)
+            return False
+
     def on_session(self, manifest: dict) -> None:
         try:
             m = {k: v for k, v in manifest.items() if k != "subscribed_detail"}
@@ -364,6 +379,21 @@ class MongoSink:
     def close(self, timeout: float = 15) -> None:
         self._stop.set()
         self._t.join(timeout)
+
+
+def restore_contracts(db, data_dir) -> list[str]:
+    """Write back any contract snapshot that exists in MongoDB but not on disk. Returns the days restored."""
+    import gzip
+    from pathlib import Path
+    out_dir = Path(data_dir) / "instruments"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    restored = []
+    for doc in db.contract_snapshots.find({}):
+        f = out_dir / f"contracts_{doc['_id']}.json"
+        if not f.exists():
+            f.write_text(gzip.decompress(bytes(doc["gz"])).decode())
+            restored.append(doc["_id"])
+    return sorted(restored)
 
 
 def open_sink(s, log=print, client=None) -> MongoSink | None:
