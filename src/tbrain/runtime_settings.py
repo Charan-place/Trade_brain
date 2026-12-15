@@ -15,7 +15,10 @@ import json
 import os
 import time
 import uuid
+from datetime import datetime
 from pathlib import Path
+
+from tbrain.timeutil import IST
 
 ALLOWED = ("allow_afternoon", "dd_stop", "t1_direction_check", "vol_regime_filter", "regime_gate",
            "event_calendar_gate")
@@ -28,6 +31,10 @@ def clean(d: dict | None) -> dict:
     if mode in MODES:
         out["mode"] = mode
     return out
+
+
+def _today() -> str:
+    return datetime.now(IST).date().isoformat()
 
 
 class _Store:
@@ -51,6 +58,28 @@ class _Store:
         doc.update(update)
         self._save(doc)
         return clean(doc)
+
+    # ---- hard stop: kept apart from the settings doc so that no other write can overwrite it. There is no "clear".
+    def _load_halt(self) -> dict:  # pragma: no cover - overridden
+        raise NotImplementedError
+
+    def _save_halt(self, doc: dict) -> None:  # pragma: no cover - overridden
+        raise NotImplementedError
+
+    def halted(self, day: str | None = None) -> str | None:
+        """Why real trading is stopped for `day` (default: today, IST), or None. Raises if it cannot be read."""
+        h = self._load_halt()
+        return (h.get("why") or "stopped for today") if h.get("day") == (day or _today()) else None
+
+    def halt_today(self, why: str, day: str | None = None) -> str:
+        """Stop real trading until the next day. The first reason given for a day is kept."""
+        day = day or _today()
+        first = self.halted(day)
+        if first is None:
+            self._save_halt({"day": day, "why": str(why)[:200], "ms": time.time() * 1000})
+        why = first or str(why)[:200]
+        self.set_real(on=False, why_off=why)
+        return why
 
     # ---- real money (owner only; validated by the web layer before it gets here)
     def get_real(self) -> dict:
@@ -85,6 +114,20 @@ class FileSettings(_Store):
     def __init__(self, path: Path):
         self.path = Path(path)
 
+    def _load_halt(self) -> dict:
+        try:
+            d = json.loads(self.path.with_name("halt.json").read_text())
+        except FileNotFoundError:
+            return {}
+        return d if isinstance(d, dict) else {}   # an unreadable file raises: callers then refuse new entries
+
+    def _save_halt(self, doc: dict) -> None:
+        f = self.path.with_name("halt.json")
+        f.parent.mkdir(parents=True, exist_ok=True)
+        tmp = f.with_suffix(".tmp")
+        tmp.write_text(json.dumps(doc))
+        os.replace(tmp, f)
+
     def _load(self) -> dict:
         try:
             d = json.loads(self.path.read_text())
@@ -102,6 +145,13 @@ class FileSettings(_Store):
 class DictSettings(_Store):
     def __init__(self, d, key: str = "settings"):
         self.d, self.key = d, key
+
+    def _load_halt(self) -> dict:
+        d = self.d.get(self.key + "_halt")      # errors propagate: callers then refuse new entries
+        return dict(d) if isinstance(d, dict) else {}
+
+    def _save_halt(self, doc: dict) -> None:
+        self.d[self.key + "_halt"] = doc
 
     def _load(self) -> dict:
         try:

@@ -17,9 +17,11 @@ from datetime import datetime
 from pathlib import Path
 
 from tbrain.execution.broker import CANCELLED, DONE, FILLED, OPEN, REJECTED, BrokerError, tick_down, tick_up
+from tbrain.signals.engine import real_cost_per_lot
 from tbrain.timeutil import IST
 
 ACTIVE = ("approval", "entry", "open", "exiting")
+STOP_ATTEMPTS = 3
 
 
 @dataclass
@@ -32,6 +34,7 @@ class BookConfig:
     safety_stop_r: float = 2.0           # broker-side stop distance in R (premium); exits normally follow the signal
     cost_per_lot_inr: float = 40.0
     confirm_each: bool = False
+    real_costs: bool = False             # True: P&L uses the actual charge schedule instead of the flat figure
 
 
 class TradeBook:
@@ -45,6 +48,7 @@ class TradeBook:
         self.store = (Path(store_dir) / f"{name}.jsonl") if store_dir else None
         self.on_event = on_event
         self.errors = 0
+        self.stop_failed: str | None = None   # set when a filled position could not be protected
         # Real broker orders outlive the recorder process and must be resumed. PaperBroker's
         # in-memory orders do not, so restoring its journal would leave dangling IDs (e.g. P1).
         if self.name == "real":
@@ -323,17 +327,40 @@ class TradeBook:
             s = self.broker.get(t["stop_order"])
             if s.status == OPEN and s.qty - s.filled_qty == held:
                 return
+            if s.status == REJECTED:
+                self._stop_failure(t, f"broker rejected the stop: {s.reason}")
+                return
             if s.status == OPEN:                       # entry topped up (partial fills): resize the stop
                 self.broker.cancel(s.id)
         entry = t["entry_price"]
         risk = max(entry - (t["p_sl"] or entry * 0.9), 0.05)
         trig = tick_down(entry - self.cfg.safety_stop_r * risk)
+        if t.get("risk_alloc"):                       # budgeted trade: the broker stop may not risk more than its budget
+            room = t["risk_alloc"] - real_cost_per_lot(entry, t["p_sl"] or entry, t["qty"])
+            trig = max(trig, tick_up(entry - max(room, 0.0) / t["qty"]))
         n = len(t.setdefault("stop_history", []))
-        o = self.broker.place(ref=f"{t['id']}:S{n}", instrument=t["instrument"], side="SELL", qty=held, kind="SL_M",
-                              trigger=trig)
+        try:
+            o = self.broker.place(ref=f"{t['id']}:S{n}", instrument=t["instrument"], side="SELL", qty=held, kind="SL_M",
+                                  trigger=trig)
+        except BrokerError as e:
+            self._err(t, e)
+            t["stop_failures"] = t.get("stop_failures", 0) + 1
+            if t["stop_failures"] >= STOP_ATTEMPTS:
+                self._stop_failure(t, f"stop could not be placed after {STOP_ATTEMPTS} attempts")
+            return
+        t["stop_failures"] = 0
         t["stop_history"].append(o.id)
         t["stop_order"] = o.id
         self._rec(t, "stop_placed", trigger=trig, qty=held, order=o.to_json())
+        if o.status == REJECTED:
+            self._stop_failure(t, f"broker rejected the stop: {o.reason}")
+
+    def _stop_failure(self, t: dict, why: str) -> None:
+        """A position without a protective stop is closed at once; the hub then stops real trading for the day."""
+        self.stop_failed = why
+        t["state"] = "exiting"
+        t["exit_reason"] = t.get("exit_reason") or why
+        self._rec(t, "stop_failed", reason=why)
 
     def _advance_exit(self, t: dict) -> None:
         if t["entry_order"]:
@@ -365,7 +392,8 @@ class TradeBook:
     def _finish(self, t: dict) -> None:
         t["state"], t["closed_ms"] = "closed", self.now_fn()
         t["exit_price"] = round(t["exit_value"] / t["exit_qty"], 4) if t["exit_qty"] else None
-        cost = self.cfg.cost_per_lot_inr * t["lots"]
+        cost = (real_cost_per_lot(t["entry_price"] or 0, t["exit_price"] or 0, t["filled_qty"]) if self.cfg.real_costs
+                else self.cfg.cost_per_lot_inr * t["lots"])
         t["pnl"] = round((t["exit_value"] - (t["entry_price"] or 0) * t["filled_qty"]) - cost, 2)
         self._rec(t, "closed", pnl=t["pnl"], exit_price=t["exit_price"], reason=t.get("exit_reason"))
 

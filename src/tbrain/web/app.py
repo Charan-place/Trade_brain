@@ -549,6 +549,10 @@ def create_app(s, *, state_source=None, db=None, tokens=None, oauth=None, on_ups
             return JSONResponse({"error": "bad json"}, status_code=400)
         if not isinstance(body, dict):
             return JSONResponse({"error": "bad json"}, status_code=400)
+        if body.get("halt_today") is True:              # the STOP button: no confirmation, no undo until tomorrow
+            await asyncio.to_thread(settings_store.halt_today, "STOP button pressed")
+            return {"real": await asyncio.to_thread(settings_store.get_real),
+                    "halted": await asyncio.to_thread(settings_store.halted)}
         if "loss_cap" in body:
             try:
                 cap = float(body["loss_cap"])
@@ -561,6 +565,9 @@ def create_app(s, *, state_source=None, db=None, tokens=None, oauth=None, on_ups
             if body["on"] is True:
                 if str(body.get("confirm", "")).strip().lower() != CONFIRM_PHRASE:
                     return JSONResponse({"error": f'type exactly: {CONFIRM_PHRASE}'}, status_code=400)
+                if await asyncio.to_thread(settings_store.halted):
+                    return JSONResponse({"error": "real trading is stopped for today - it can be turned on tomorrow"},
+                                        status_code=409)
                 await asyncio.to_thread(settings_store.set_real, on=True, why_off=None)
             elif body["on"] is False:
                 await asyncio.to_thread(settings_store.set_real, on=False, why_off="switched off by you")

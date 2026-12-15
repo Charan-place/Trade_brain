@@ -1087,16 +1087,19 @@ footer{padding-top:12px;border-top:1px solid var(--grid)}
     const focus = document.activeElement && document.activeElement.id;
     const realPnl = (RB.realized_pnl || 0) + (RB.unrealized_pnl || 0), paperPnl = (P.realized_pnl || 0) + (P.unrealized_pnl || 0);
     const offNote = X.offline ? `<div class="st" style="flex-basis:100%;margin-bottom:6px">Brain isn't running right now (market closed or not started). You can connect Groww and set the switch and cap; trades start when the brain runs.${R.note ? " · " + esc(R.note) : ""}</div>` : "";
-    $("realBody").innerHTML = offNote + `
+    const stopRow = R.halted
+      ? `<div style="flex-basis:100%"><b class="neg">REAL TRADING STOPPED FOR TODAY</b> · ${esc(R.halted)} · no new real orders until tomorrow</div>`
+      : `<div style="flex-basis:100%"><button class="rbtn stop" id="haltDay" title="Sells open real positions now and blocks all new real orders until tomorrow. Cannot be undone today.">STOP real trading for today</button></div>`;
+    $("realBody").innerHTML = offNote + stopRow + `
       <div class="stat" data-tip="info" data-info="Real money|ON means the next new call places a real order (if funds and checks allow). OFF closes open real positions at the current price and disconnects the broker.">
         <span>Real money</span><b class="${R.on ? "pos" : ""}">${R.on ? "ON" : "OFF"}</b>${!R.on && R.why_off ? `<span>${esc(R.why_off)}</span>` : ""}</div>
       <div class="stat" data-tip="info" data-info="Broker|Your Groww connection for today. Approve today's API access on Groww's API Keys page, then press Connect Groww."><span>Broker</span><b>${R.connected ? "connected" : "not connected"}</b>${R.connected ? `<span>${esc(R.broker || "groww")}</span>` : `<span><button class="rbtn" id="connectBroker" style="padding:4px 10px">Connect Groww</button></span>`}</div>
       <div class="stat" data-tip="info" data-info="Real P&L today|Closed plus open real trades, at the bid, after estimated costs."><span>Real today</span><b class="${pnlCls(realPnl)}">${money(realPnl)}</b><span>${RB.open || 0} open · ${RB.orders_today || 0} orders</span></div>
       <div class="stat" data-tip="info" data-info="Paper today|Simulated orders at live bid/ask on every call. Always runs; never affected by real exits or switches."><span>Paper today</span><b class="${pnlCls(paperPnl)}">${money(paperPnl)}</b><span>${P.open || 0} open · ${P.orders_today || 0} orders</span></div>
-      <label class="stat" data-tip="info" data-info="Daily loss cap|When today's real loss reaches this, real money switches off and open real positions close. Max ₹${Math.round(R.loss_cap_max || 0).toLocaleString("en-IN")} (set in .env).">
+      <label class="stat" data-tip="info" data-info="Daily loss cap|A trade is taken only if its loss at the stop fits what is left of this. When today's real loss reaches it, open real positions close and real trading stops until tomorrow. Max ₹${Math.round(R.loss_cap_max || 0).toLocaleString("en-IN")} (set in .env).">
         <span>Daily loss cap (₹)</span><span style="display:flex;gap:6px"><input id="capIn" type="number" min="1" max="${R.loss_cap_max || ""}" step="100" value="${capDraft ?? Math.round(R.loss_cap || 0)}" style="width:110px"><button class="rbtn" id="capSave">Save</button></span></label>
       <div class="stat" style="min-width:260px">
-        ${R.on
+        ${R.halted ? `<span>Switch locked until tomorrow</span>` : R.on
           ? `<span>Turn off</span><span style="display:flex;gap:6px"><button class="rbtn stop" id="realOff" title="Closes open real positions at the current price, then disconnects">Turn real money off</button><button class="rbtn" id="exitAll" ${RB.open ? "" : "disabled"}>Exit all real</button></span>`
           : `<span>Type <b style="font-size:12px">${esc(phrase)}</b> to turn on</span><span style="display:flex;gap:6px"><input id="phraseIn" autocomplete="off" placeholder="${esc(phrase)}" value="${esc(realDraft)}" style="width:190px"><button class="rbtn go" id="realOn" ${realDraft.trim().toLowerCase() === phrase ? "" : "disabled"}>Turn on</button></span>`}
         <span>${R.lots || 1} lot per call · max ${R.max_open || 2} open${R.confirm_each ? " · you approve each entry" : ""}</span></div>`;
@@ -1117,6 +1120,11 @@ footer{padding-top:12px;border-top:1px solid var(--grid)}
     if ($("realOff")) $("realOff").onclick = async () => {
       try { await postJSON("/api/real", {on: false}); toast("<b>Real money OFF</b><br>Closing open real positions at the current price, then disconnecting."); pollReal(true); }
       catch (err) { toast(`<b>Failed</b><br>${esc(err.message)}`); }
+    };
+    if ($("haltDay")) $("haltDay").onclick = async () => {
+      $("haltDay").disabled = true;
+      try { await postJSON("/api/real", {halt_today: true}); toast("<b>Stopped for today</b><br>No new real orders. Open real positions are being sold if the brain is running; check your Groww app."); pollReal(true); }
+      catch (err) { toast(`<b>STOP FAILED</b><br>${esc(err.message)}. Close positions in the Groww app.`); $("haltDay").disabled = false; }
     };
     if ($("exitAll")) $("exitAll").onclick = async () => {
       try { await postJSON("/api/real/exit", {all: true}); toast("<b>Exit all sent</b><br>Selling every open real position now."); }

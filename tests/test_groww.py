@@ -5,6 +5,7 @@ import time
 
 import pytest
 
+from tbrain.signals.engine import real_cost_per_lot
 from tbrain.brokers.groww.broker import GrowwBroker, groww_ref
 from tbrain.execution.broker import CANCELLED, FILLED, OPEN, REJECTED, BrokerError
 from tbrain.orderserver.signing import Verifier, headers, sign
@@ -13,6 +14,22 @@ NIFTY = {"exchange": "NSE", "exchange_token": "35003", "trading_symbol": "NIFTY2
          "strike_price": "22600", "expiry_date": "2026-10-27", "lot_size": "65", "freeze_quantity": "1800"}
 SENSEX = {"exchange": "BSE", "exchange_token": "868062", "trading_symbol": "SENSEX26OCT73600PE", "instrument_type": "PE",
           "strike_price": "73600", "expiry_date": "2026-10-29", "lot_size": "20", "freeze_quantity": "1000"}
+
+
+
+class GrowwAPIException(Exception):          # mirrors growwapi.groww.exceptions
+    def __init__(self, msg, code):
+        super().__init__(msg); self.msg, self.code = msg, code
+
+
+class GrowwAPINotFoundException(GrowwAPIException):
+    def __init__(self):
+        super().__init__("The requested resource was not found. Please check the URL or relevant parameters.", "404")
+
+
+class GrowwAPIRateLimitException(GrowwAPIException):
+    def __init__(self):
+        super().__init__("Rate limit exceeded.", "429")
 
 
 class FakeGroww:
@@ -77,7 +94,7 @@ class FakeGroww:
 
     def get_order_status_by_reference(self, segment, order_reference_id, timeout=None):
         if order_reference_id not in self.by_ref:
-            return {"status": "SUCCESS", "payload": {}}  # genuinely no prior order: a normal empty result, not an error
+            raise GrowwAPINotFoundException()  # what real growwapi does: HTTP 404 -> exception, never an empty payload
         o = self.orders[self.by_ref[order_reference_id]]
         return {"status": "SUCCESS", "payload": {"groww_order_id": o["groww_order_id"], "order_status": o["order_status"]}}
 
@@ -150,6 +167,23 @@ def test_lost_reply_is_recovered_by_reference_never_duplicated():
     o = b.place(ref="real:c2:E", instrument="NSE_FO|35003", side="BUY", qty=65, kind="LIMIT", price=100.0)  # retry
     assert len([c for c in f.calls if c[0] == "place"]) == 1 and o.filled_qty == 65   # only ONE real order
     assert f.by_ref[groww_ref("real:c2:E")] == o.id
+
+
+def test_new_order_is_placed_when_groww_says_reference_not_found():
+    b, f = gb()
+    o = b.place(ref="real:new:E", instrument="NSE_FO|35003", side="BUY", qty=65, kind="LIMIT", price=100.0)
+    assert o.filled_qty == 65 and sum(c[0] == "place" for c in f.calls) == 1
+
+
+def test_other_groww_errors_on_the_reference_check_still_refuse():
+    b, f = gb()
+    for exc in (GrowwAPIRateLimitException(), GrowwAPIException("internal error", "GA000")):
+        def boom(*a, _e=exc, **kw):
+            raise _e
+        f.get_order_status_by_reference = boom
+        with pytest.raises(BrokerError, match="could not verify order reference"):
+            b.place(ref="real:c8:E", instrument="NSE_FO|35003", side="BUY", qty=65, kind="LIMIT", price=100.0)
+    assert not any(c[0] == "place" for c in f.calls)
 
 
 def test_idempotency_check_failure_refuses_to_place_rather_than_risk_a_duplicate():
@@ -280,6 +314,6 @@ def test_hub_runs_real_orders_on_its_own_thread_via_the_order_server():
             time.sleep(0.1)
         r = h.snapshot()["real"]["trades"]["c1"]
         assert r["state"] == "closed" and fake.pos["NIFTY26OCT22600PE"] == 0 and stops[0]["order_status"] == "CANCELLED"
-        assert r["pnl"] == pytest.approx((104.0 - 100.0) * 65 - 40)
+        assert r["pnl"] == pytest.approx((104.0 - 100.0) * 65 - real_cost_per_lot(100.0, 104.0, 65), abs=0.01)
     finally:
         h.stop()

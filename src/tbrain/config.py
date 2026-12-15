@@ -96,8 +96,8 @@ class Settings:
     dd_peak_r: float = 2.0
     dd_giveback_r: float = 2.0
     # Execution (paper always; real only for the owner, when switched on + connected + funded)
-    real_daily_loss_cap: float = 3000.0
-    real_loss_cap_max: float = 10000.0
+    real_daily_loss_cap: float = 1000.0
+    real_loss_cap_max: float = 1000.0
     real_lots: int = 1
     real_max_open: int = 2
     real_max_orders: int = 20
@@ -168,8 +168,8 @@ class Settings:
             dd_stop=e.get("TBRAIN_DD_STOP", "1") not in ("0", "false", "False", "off"),
             dd_peak_r=float(e.get("TBRAIN_DD_PEAK_R", 2.0)),
             dd_giveback_r=float(e.get("TBRAIN_DD_GIVEBACK_R", 2.0)),
-            real_daily_loss_cap=float(e.get("TBRAIN_REAL_DAILY_LOSS_CAP", 3000)),
-            real_loss_cap_max=float(e.get("TBRAIN_REAL_DAILY_LOSS_CAP_MAX", 10000)),
+            real_daily_loss_cap=float(e.get("TBRAIN_REAL_DAILY_LOSS_CAP", 1000)),
+            real_loss_cap_max=float(e.get("TBRAIN_REAL_DAILY_LOSS_CAP_MAX", 1000)),
             real_lots=max(1, _int(e, "TBRAIN_REAL_LOTS", 1)),
             real_max_open=max(1, _int(e, "TBRAIN_REAL_MAX_OPEN", 2)),
             real_max_orders=max(1, _int(e, "TBRAIN_REAL_MAX_ORDERS", 20)),

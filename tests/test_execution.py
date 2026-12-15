@@ -13,6 +13,7 @@ from tbrain.execution.book import BookConfig, TradeBook
 from tbrain.execution.broker import CANCELLED, FILLED, OPEN, BrokerError, PaperBroker, tick_down, tick_up
 from tbrain.execution.hub import CONFIRM_PHRASE, ExecutionHub
 from tbrain.runtime_settings import DictSettings
+from tbrain.signals.engine import real_cost_per_lot
 from tbrain.timeutil import IST
 
 INS = "NSE_FO|123"
@@ -316,7 +317,8 @@ def test_real_full_trade_when_everything_is_ok():
     feed(h, clock, {INS: q(108.0, 108.4)}, rb)
     h.on_event("close", {"id": "c1", "outcome": "T2"}); feed(h, clock, {INS: q(108.0, 108.4)}, rb)
     r = h.snapshot()["real"]["trades"]["c1"]
-    assert r["state"] == "closed" and rb.position(INS) == 0 and r["pnl"] == pytest.approx((108.0 - 100.4) * 65 - 40)
+    assert r["state"] == "closed" and rb.position(INS) == 0
+    assert r["pnl"] == pytest.approx((108.0 - 100.4) * 65 - real_cost_per_lot(100.4, 108.0, 65), abs=0.01)   # actual charges
 
 
 def test_confirm_each_needs_approval_and_expires():
@@ -561,7 +563,8 @@ def test_owner_real_switch_needs_the_exact_phrase_and_cap_is_bounded():
     assert r.status_code == 200 and r.json()["real"]["on"] is True
     assert c.post("/api/real", json={"loss_cap": 999999}).status_code == 400
     assert c.post("/api/real", json={"loss_cap": "abc"}).status_code == 400
-    assert c.post("/api/real", json={"loss_cap": 2500}).json()["real"]["loss_cap"] == 2500
+    assert c.post("/api/real", json={"loss_cap": 2500}).status_code == 400                      # ceiling is 1000 by default
+    assert c.post("/api/real", json={"loss_cap": 800}).json()["real"]["loss_cap"] == 800
     r = c.post("/api/real", json={"on": False})
     assert r.json()["real"]["on"] is False and r.json()["real"]["why_off"] == "switched off by you"
     assert c.post("/api/real/exit", json={"call_id": "c1"}).json()["queued"]["kind"] == "exit"

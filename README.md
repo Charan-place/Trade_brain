@@ -226,7 +226,7 @@ The brain only suggests. If **you** choose to act on a call:
 | `TBRAIN_OWNER_EMAIL` | first allowed email | Hosted app: the account whose Upstox login feeds the brain |
 | `TBRAIN_SESSION_SECRET`, `TBRAIN_ENCRYPTION_KEY` | — | Hosted app: cookie signing key; Fernet key that encrypts Upstox tokens in MongoDB |
 | `TBRAIN_PUBLIC_URL` | — | Hosted app: its https address (used for redirects and secure cookies) |
-| `TBRAIN_REAL_DAILY_LOSS_CAP` / `_MAX` | `3000` / `10000` | Real money: daily loss cap (editable on the dashboard, never above the max) |
+| `TBRAIN_REAL_DAILY_LOSS_CAP` / `_MAX` | `1000` / `1000` | Real money: daily loss cap (editable on the dashboard, never above the max). A new entry is taken only if its loss at the signal stop fits what is left of the cap; reaching the cap stops real trading for the day |
 | `TBRAIN_REAL_LOTS`, `TBRAIN_REAL_MAX_OPEN`, `TBRAIN_REAL_MAX_ORDERS` | `1`, `2`, `20` | Real money: lots per call, open trades, orders per day |
 | `TBRAIN_REAL_CONFIRM_EACH` | `1` | Real money: each entry waits for your *Approve* click |
 | `TBRAIN_REAL_MAX_PRICE_GAP_PCT`, `TBRAIN_REAL_SAFETY_STOP_R`, `TBRAIN_REAL_ENTRY_TIMEOUT_S` | `1.0`, `2.0`, `20` | Real money: Groww vs Upstox price check, resting stop, entry wait |
@@ -401,12 +401,13 @@ Groww is connected today, it is before 15:15, the daily loss cap is not hit, the
 (token, strike, expiry, CE/PE, lot), Groww's ask is within 1% of Upstox's, and the margin covers the order.
 Otherwise the real leg is skipped with a reason; paper goes on.
 
-**Orders.** Entry is a LIMIT at `min(ask, zone top)` (never chases; missed after 20 s). A safety SL-M rests at −2R on the
-premium (−1R after T1). Exits follow the signal: cancel the stop, then sell at MARKET, never more than you hold.
+**Orders.** Entry is a LIMIT at `min(ask, zone top)` (never chases; missed after 20 s). A safety SL-M rests at the broker, no
+further than the trade's share of the daily loss cap allows (close to the call's stop; moved to entry after T1). Exits follow the signal: cancel the stop, then sell at MARKET, never more than you hold.
 15:20 squares off everything. Positions are checked against Groww every 5 s; two mismatches in a row turn real off.
 
 **Turning off** is one click: open real trades are sold at the current price, then Groww is disconnected until you
-connect again. Hitting the loss cap does the same automatically. *Exit* / *Exit all* buttons close real trades early.
+connect again. **STOP real trading for today**, reaching the loss cap, or a stop order that cannot be placed do the
+same and also lock the switch until the next day. *Exit* / *Exit all* buttons close real trades early.
 
 ### Why a separate VM
 SEBI's retail-algo rules (from 1 Apr 2026) need orders to come from a **static IP whitelisted with the broker**.

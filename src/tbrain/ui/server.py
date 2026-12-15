@@ -85,6 +85,10 @@ def offline_real_status(s, store) -> dict:
           "pnl_today": 0.0, "confirm_each": bool(s.real_confirm_each), "lots": s.real_lots, "max_open": s.real_max_open,
           "confirm_phrase": CONFIRM_PHRASE, "brain_running": False, "note": None}
     try:
+        st["halted"] = store.halted() if store else None
+    except Exception:  # noqa: BLE001
+        st["halted"] = "stop state unreadable - new entries are refused"
+    try:
         rb = s.order_broker(timeout=3.0)
     except Exception as e:  # noqa: BLE001
         rb, st["note"] = None, f"order server settings are invalid: {e}"[:200]
@@ -103,6 +107,9 @@ def real_action(store, path: str, body: dict, max_cap: float) -> tuple[int, dict
     """Owner-only real-money actions, shared by the local server (the web app has its own auth around the same rules)."""
     from tbrain.execution.hub import CONFIRM_PHRASE
     if path == "/api/real":
+        if body.get("halt_today") is True:
+            why = store.halt_today("STOP button pressed")
+            return 200, {"real": store.get_real(), "halted": why}
         if "loss_cap" in body:
             try:
                 cap = float(body["loss_cap"])
@@ -115,6 +122,8 @@ def real_action(store, path: str, body: dict, max_cap: float) -> tuple[int, dict
             if body["on"] is True:
                 if str(body.get("confirm", "")).strip().lower() != CONFIRM_PHRASE:
                     return 400, {"error": f"type exactly: {CONFIRM_PHRASE}"}
+                if store.halted():
+                    return 409, {"error": "real trading is stopped for today - it can be turned on tomorrow"}
                 store.set_real(on=True, why_off=None)
             elif body["on"] is False:
                 store.set_real(on=False, why_off="switched off by you")

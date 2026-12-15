@@ -3,9 +3,11 @@
 Runs inside the signal engine's step (engine.on_step / engine.on_event), so live trading and replays use the same
 code. Paper is never affected by anything that happens in real (manual exits, loss cap, switch off, funds).
 
-Real orders need ALL of: switch on (owner typed the phrase) · broker connected for today · enough funds ·
-today's real loss under the cap · open/order limits · inside the entry window · broker price close to ours ·
-contract mapped. Otherwise the real leg is recorded as SKIPPED with the reason and the paper leg goes on.
+Real orders need ALL of: switch on (owner typed the phrase) · not stopped for today · broker connected for today ·
+enough funds · the trade's loss at its stop fits what is left of today's loss cap · open/order limits ·
+inside the entry window · broker price close to ours · contract mapped.
+The day is stopped (no new entries, open positions sold, no way to switch back on until tomorrow) by the STOP
+button, by reaching the loss cap, or by a protective stop that cannot be placed. Otherwise the real leg is recorded as SKIPPED with the reason and the paper leg goes on.
 """
 from __future__ import annotations
 
@@ -16,7 +18,8 @@ from datetime import datetime, time as dtime
 from pathlib import Path
 
 from tbrain.execution.book import BookConfig, TradeBook
-from tbrain.execution.broker import BrokerError, PaperBroker
+from tbrain.execution.broker import BrokerError, PaperBroker, tick_up
+from tbrain.signals.engine import real_cost_per_lot
 from tbrain.timeutil import IST
 
 SQUARE_OFF = dtime(15, 20)
@@ -36,13 +39,15 @@ class ExecutionHub:
                     entry_timeout_s=s.real_entry_timeout_s)
         self.paper = TradeBook("paper", PaperBroker(now_fn=self.now_fn), BookConfig(**base), log=log,
                                store_dir=store_dir, on_event=self._emit, now_fn=self.now_fn)
-        self.real = (TradeBook("real", real_broker, BookConfig(**base, confirm_each=s.real_confirm_each), log=log,
+        self.real = (TradeBook("real", real_broker,
+                               BookConfig(**base, confirm_each=s.real_confirm_each, real_costs=True), log=log,
                                store_dir=store_dir, on_event=self._emit, now_fn=self.now_fn,
                                quote_fn=lambda k: self._quotes.get(k)) if real_broker else None)
         self._connected = False
         self._real_snap = None
         self.real_on = False
         self.why_off = None
+        self._halt: tuple | None = None       # (day, why): once seen, a stop cannot be undone within this process
         self._seen_cmds: set[str] = set()
         self._last_poll = -1e18
         self._quotes: dict[str, dict] = {}
@@ -103,6 +108,33 @@ class ExecutionHub:
             cap = float(self.s.real_daily_loss_cap)
         return max(0.0, min(cap, float(self.s.real_loss_cap_max)))
 
+    # ------------------------------------------------------------------ stop for the day
+    def _today(self) -> str:
+        return datetime.fromtimestamp(self.now_fn() / 1000, IST).date().isoformat()
+
+    def halt_reason(self) -> str | None:
+        """Why real trading is stopped today, or None. Raises if the stored state cannot be read."""
+        day = self._today()
+        if self._halt and self._halt[0] == day:
+            return self._halt[1]
+        why = self.store.halted(day) if self.store else None
+        if why:
+            self._halt = (day, why)
+        return why
+
+    def halt_for_day(self, why: str) -> None:
+        day = self._today()
+        if self._halt and self._halt[0] == day:
+            return
+        self._halt = (day, why)
+        self.log(f"[real] STOPPED FOR TODAY: {why}")
+        if self.store:
+            try:
+                self.store.halt_today(why, day)
+            except Exception as e:  # noqa: BLE001 - the in-memory stop still holds
+                self.log(f"[real] could not save today's stop: {e!r}")
+        self._turn_off(why)
+
     def _poll(self, force: bool = False) -> None:
         now = self.now_fn()
         if not self.store or (not force and now - self._last_poll < 2000):
@@ -110,7 +142,24 @@ class ExecutionHub:
         self._last_poll = now
         try:
             r = self.store.get_real()
-            want = bool(r.get("on"))
+            try:
+                halted = self.halt_reason()
+            except Exception as e:  # noqa: BLE001 - the entry gate refuses on its own; manual exits must still be read
+                self.log(f"[real] could not read today's stop state: {e!r}")
+                halted = "stop state unreadable"
+                self.real_on, self.why_off = False, halted
+                r = {**r, "on": False}
+                still_unknown = True
+            else:
+                still_unknown = False
+            if halted and not still_unknown:
+                still_open = self.real and any(t["state"] != "exiting" for t in self.real.open_trades())
+                if self.real_on or still_open:
+                    self._turn_off(halted)
+                elif r.get("on"):
+                    self._set_off(halted)
+                self.why_off = halted
+            want = bool(r.get("on")) and not halted
             if want and not self.real_enabled:
                 self.real_on, self.why_off = False, "real execution disabled in test run"
                 return
@@ -146,6 +195,11 @@ class ExecutionHub:
             if t and t.get("mode", "balanced") != self._get_selected_mode():
                 self.real.exit(t["id"], "mode changed before approval")
                 return
+            if t and t["state"] == "approval":     # conditions may have changed while it waited
+                ok, why = self._may_enter(t)
+                if not ok:
+                    self.real.exit(t["id"], why)
+                    return
             self.real.approve(c["call_id"])
 
     def _get_selected_mode(self) -> str:
@@ -272,19 +326,65 @@ class ExecutionHub:
             return 0.0
         return self.real.realized_pnl() + self.real.unrealized_pnl()
 
+    def real_net_today(self) -> float:
+        """Closed P&L plus open P&L at the bid, after the estimated charges of closing the open positions."""
+        if not self.real:
+            return 0.0
+        exit_costs = 0.0
+        for t in self.real.open_trades():
+            held = self.real.held(t)
+            bid = (self._quotes.get(t["instrument"]) or {}).get("bp1")
+            if held and t.get("entry_price"):
+                exit_costs += real_cost_per_lot(t["entry_price"], bid or t["entry_price"], held)
+        return self.real_pnl_today() - exit_costs
+
+    def _may_enter(self, t: dict):
+        """Today's stop, the switch and the loss budget. On success records the trade's share of the budget."""
+        try:
+            halted = self.halt_reason()
+        except Exception:  # noqa: BLE001 - if the stop state is unknown, do not buy
+            return False, "could not read today's stop state"
+        if halted:
+            return False, f"stopped for today: {halted}"
+        if not self.real_on:
+            return False, self.why_off or "real money is off"
+        cap = self.loss_cap()
+        if self.real_net_today() <= -cap:
+            return False, f"daily loss cap ₹{cap:,.0f} reached"
+        ask = (self._quotes.get(t["instrument"]) or {}).get("ap1")
+        hi = (t.get("zone") or [None, None])[1] or t.get("signal_entry")
+        p_sl = t.get("p_sl")
+        limit = tick_up(min(ask, hi) if ask and hi else (ask or hi or 0))
+        if not p_sl or p_sl >= limit:
+            return False, "call has no usable stop"
+        need = (limit - p_sl) * t["qty"] + real_cost_per_lot(limit, p_sl, t["qty"])
+        # profits do not enlarge the budget; losses shrink it; every other live trade keeps its share reserved
+        reserved = sum(o.get("risk_alloc", cap) for o in self.real.open_trades() if o["id"] != t["id"])
+        room = cap + min(0.0, self.real.realized_pnl()) - reserved
+        if need > room:
+            return False, f"risk ₹{need:,.0f} at the stop exceeds ₹{max(room, 0):,.0f} left of the daily cap"
+        t["risk_alloc"] = round(need, 2)
+        return True, None
+
     def _real_gate(self, t: dict, call: dict):
         b = self.real.broker
         if not self.recovery_ok:
             return False, "execution recovery could not be verified; real entries are paused"
+        try:
+            halted = self.halt_reason()
+        except Exception:  # noqa: BLE001
+            return False, "could not read today's stop state"
+        if halted:
+            return False, f"stopped for today: {halted}"
         if not self.real_on:
             return False, self.why_off or "real money is off"
         if not getattr(b, "connected", False):
             return False, "broker not connected today"
         if not self._in_window(self.now_fn()):
             return False, "too close to the 15:20 square-off"
-        cap = self.loss_cap()
-        if self.real_pnl_today() <= -cap:
-            return False, f"daily loss cap ₹{cap:,.0f} reached"
+        ok, why = self._may_enter(t)
+        if not ok:
+            return False, why
         if hasattr(b, "supports") and not b.supports(t["instrument"]):
             return False, "contract not mapped on the broker"
         if hasattr(b, "matches"):
@@ -340,9 +440,9 @@ class ExecutionHub:
             self.real.orders_today = 0
         if datetime.fromtimestamp(now_ms / 1000, IST).time() >= SQUARE_OFF:
             self.real.exit_all("15:20 square-off")
-        if self.real_on and self.real_pnl_today() <= -self.loss_cap():
-            self._turn_off(f"daily loss cap ₹{self.loss_cap():,.0f} reached")
+        self._check_limits()
         self.real.tick(now_ms)
+        self._check_limits()
         if getattr(self, "_disconnect_when_flat", False) and not self.real.open_trades():
             self._disconnect_when_flat = False
             try:
@@ -354,6 +454,14 @@ class ExecutionHub:
         if now_ms - self._last_reconcile >= 5000:
             self._last_reconcile = now_ms
             self._reconcile()
+
+    def _check_limits(self) -> None:
+        if self.real.stop_failed:
+            why, self.real.stop_failed = self.real.stop_failed, None
+            self.halt_for_day(f"position could not be protected ({why}) - check the Groww app")
+        cap = self.loss_cap()
+        if (self.real_on or self.real.open_trades()) and self.real_net_today() <= -cap:
+            self.halt_for_day(f"daily loss cap ₹{cap:,.0f} reached")
 
     def _reconcile(self) -> None:
         """Our record vs the broker's positions. Two mismatches in a row -> real money off + alert."""
@@ -385,6 +493,9 @@ class ExecutionHub:
                 real = self._real_part()
         return {"paper": self.paper.snapshot(), **real}
 
+    def _halt_view(self) -> str | None:
+        return self._halt[1] if self._halt and self._halt[0] == self._today() else None
+
     def _real_part(self, empty: bool = False) -> dict:
         b = self.real.broker if self.real else None
         if self.real and not empty:
@@ -392,7 +503,7 @@ class ExecutionHub:
         else:
             real = {"trades": dict(self._skips), "realized_pnl": 0, "unrealized_pnl": 0, "open": 0, "orders_today": 0}
         return {"real": real,
-                "real_status": {"on": self.real_on, "why_off": self.why_off, "connected": self._connected,
+                "real_status": {"on": self.real_on, "why_off": self.why_off, "halted": self._halt_view(), "connected": self._connected,
                                 "broker": getattr(b, "name", None), "loss_cap": self.loss_cap(),
                                 "loss_cap_max": float(self.s.real_loss_cap_max), "pnl_today": round(self.real_pnl_today(), 2),
                                 "confirm_each": bool(self.s.real_confirm_each), "lots": self.s.real_lots,
