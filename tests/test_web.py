@@ -104,6 +104,29 @@ def test_unlisted_accounts_land_on_request_access_and_can_be_approved():
     assert c.get("/api/state").status_code == 200
 
 
+def test_private_dashboard_denies_even_a_previously_approved_viewer():
+    s = _settings()
+    s.require_private_owner()
+    db = mongomock.MongoClient()["t"]
+    db.access.insert_one({"_id": "viewer@gmail.com", "status": "approved"})
+    oauth = FakeOAuth()
+    oauth.google.userinfo = {"email": "viewer@gmail.com", "email_verified": True}
+    c = TestClient(create_app(s, state_source=MemState(), db=db, oauth=oauth))
+    assert "restricted to its owner" in c.get("/login").text
+    assert c.get("/api/state").status_code == 401
+    oauth.google.userinfo = {"email": OWNER, "email_verified": True}
+    assert c.get("/login").status_code == 200
+    assert c.get("/api/state").status_code == 200
+
+
+def test_portable_hosted_state_is_shared_across_processes_and_scoped_to_owner():
+    db = mongomock.MongoClient()["t"]
+    publish = S.make_dict_publisher(S.MongoState(db, OWNER), every_s=0)
+    publish({"mode": "live"})
+    assert S.DictStateSource(S.MongoState(db, OWNER)).latest() == {"mode": "live"}
+    assert S.DictStateSource(S.MongoState(db, "viewer@gmail.com")).latest() == S.EMPTY
+
+
 def test_admin_access_page_is_owner_only_and_lists_requests():
     c, s, db, *_ = _client()
     c.get("/login")                                                 # owner signs in
@@ -289,3 +312,14 @@ def test_rule_switches_owner_only_json_only():
     v.get("/login")
     assert v.get("/api/settings").json()["can_edit"] is False
     assert v.post("/api/settings", json={"allow_afternoon": True}).status_code == 403
+
+
+def test_single_vm_local_state_is_shared_between_processes(tmp_path):
+    from tbrain.runtime_settings import DictSettings
+    writer, reader = S.LocalState(tmp_path / "st"), S.LocalState(tmp_path / "st")   # recorder / web app
+    S.make_dict_publisher(writer, every_s=0)({"mode": "live", "x": [1, 2]})
+    assert S.DictStateSource(reader).latest() == {"mode": "live", "x": [1, 2]}
+    DictSettings(reader).set_real(on=True)                       # dashboard switch, read back by the recorder
+    assert DictSettings(writer).get_real()["on"] is True
+    assert reader.get("missing") is None
+    assert not list((tmp_path / "st").glob("*.tmp"))

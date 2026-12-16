@@ -59,6 +59,16 @@ def _int(env: dict[str, str], key: str, default: int) -> int:
         return default
 
 
+def _order_server_cert(e: dict) -> str:
+    """The order server's pinned certificate: TBRAIN_ORDER_SERVER_CERT (PEM, newlines may be written as \\n) or,
+    on a VM, TBRAIN_ORDER_SERVER_CERT_FILE (path to the PEM file)."""
+    pem = e.get("TBRAIN_ORDER_SERVER_CERT", "").replace("\\n", "\n")
+    path = e.get("TBRAIN_ORDER_SERVER_CERT_FILE", "").strip()
+    if not pem and path:
+        pem = Path(path).read_text(encoding="utf-8")
+    return pem
+
+
 @dataclass
 class Settings:
     api_key: str = field(default="", repr=False)
@@ -120,6 +130,12 @@ class Settings:
     owner_email: str = ""
     session_secret: str = field(default="", repr=False)
     encryption_key: str = field(default="", repr=False)
+    private_owner: bool = False
+
+    def require_private_owner(self) -> None:
+        if not self.owner_email or "@" not in self.owner_email or self.allowed_emails != (self.owner_email,):
+            raise RuntimeError("Set TBRAIN_OWNER_EMAIL and TBRAIN_ALLOWED_EMAILS to the same single email")
+        self.private_owner = True
 
     def order_broker(self, timeout: float = 10.0):
         """RemoteBroker for the static-IP order server, or None when it is not configured."""
@@ -179,7 +195,7 @@ class Settings:
             real_entry_timeout_s=float(e.get("TBRAIN_REAL_ENTRY_TIMEOUT_S", 20)),
             order_server_url=e.get("TBRAIN_ORDER_SERVER_URL", "").rstrip("/"),
             order_server_token=e.get("TBRAIN_ORDER_SERVER_TOKEN", ""),
-            order_server_cert=e.get("TBRAIN_ORDER_SERVER_CERT", "").replace("\\n", "\n"),
+            order_server_cert=_order_server_cert(e),
             data_dir=Path(e["TBRAIN_DATA_DIR"]) if e.get("TBRAIN_DATA_DIR") else cls.data_dir,
             secrets_dir=Path(e["TBRAIN_SECRETS_DIR"]) if e.get("TBRAIN_SECRETS_DIR") else cls.secrets_dir,
             mongodb_uri=e.get("MONGODB_URI", ""),
@@ -191,6 +207,7 @@ class Settings:
             owner_email=(e.get("TBRAIN_OWNER_EMAIL", "") or e.get("TBRAIN_ALLOWED_EMAILS", "").split(",")[0]).strip().lower(),
             session_secret=e.get("TBRAIN_SESSION_SECRET", ""),
             encryption_key=e.get("TBRAIN_ENCRYPTION_KEY", ""),
+            private_owner=e.get("TBRAIN_PRIVATE_OWNER", "") == "1",
         )
 
     def require_app_credentials(self) -> None:

@@ -9,7 +9,7 @@ import json
 import ssl
 import time
 
-from tbrain.execution.broker import BrokerError, Order
+from tbrain.execution.broker import BrokerError, Order, OrderSubmissionUnknown
 from tbrain.orderserver import signing
 
 
@@ -24,23 +24,26 @@ class RemoteBroker:
             verify = True
             if cert_pem:
                 verify = ssl.create_default_context(cadata=cert_pem)
-                verify.check_hostname = False            # cert is pinned; the VM is addressed by IP
             client = httpx.Client(timeout=timeout, verify=verify)
         self.http = client
         self._conn = (0.0, False)
 
-    def _call(self, method: str, path: str, body: dict | None = None) -> dict:
+    def _call(self, method: str, path: str, body: dict | None = None, **request_options) -> dict:
         raw = json.dumps(body or {}, separators=(",", ":")).encode() if method == "POST" else b""
         h = signing.headers(self.secret, method, path, raw)
         try:
-            r = self.http.request(method, self.url + path, content=raw if method == "POST" else None, headers=h)
+            r = self.http.request(method, self.url + path, content=raw if method == "POST" else None, headers=h,
+                                  **request_options)
         except Exception as e:  # noqa: BLE001
-            raise BrokerError(f"order server unreachable: {type(e).__name__}") from None
+            exc = OrderSubmissionUnknown if path == "/broker/place" else BrokerError
+            raise exc(f"order server unreachable: {type(e).__name__}") from None
         try:
             j = r.json()
         except ValueError:
             j = {}
         if r.status_code >= 400:
+            if path == "/broker/place" and (j.get("submission_unknown") or (r.status_code >= 500 and not j.get("retry"))):
+                raise OrderSubmissionUnknown(j.get("error") or f"order server HTTP {r.status_code}")
             raise BrokerError(j.get("error") or f"order server HTTP {r.status_code}")
         return j
 
@@ -62,7 +65,7 @@ class RemoteBroker:
         return v
 
     def connect(self) -> dict:
-        r = self._call("POST", "/session/connect")
+        r = self._call("POST", "/session/connect", timeout=95.0)
         self._conn = (time.monotonic(), bool(r.get("connected")))
         return r
 
@@ -72,7 +75,14 @@ class RemoteBroker:
 
     # ---- broker interface
     def place(self, **kw) -> Order:
-        return self._order(self._call("POST", "/broker/place", kw))
+        try:
+            return self._order(self._call("POST", "/broker/place", kw))
+        except (KeyError, TypeError, ValueError) as e:
+            raise OrderSubmissionUnknown("order server returned an invalid order response") from e
+
+    def lookup(self, ref: str) -> Order | None:
+        response = self._call("POST", "/broker/lookup", {"ref": ref})
+        return self._order(response) if response.get("order") is not None else None
 
     def cancel(self, order_id: str) -> Order:
         return self._order(self._call("POST", "/broker/cancel", {"order_id": order_id}))

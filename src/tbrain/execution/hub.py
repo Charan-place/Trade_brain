@@ -29,7 +29,7 @@ CONFIRM_PHRASE = "yes use my real money"
 class ExecutionHub:
     def __init__(self, s, store, log=print, real_broker=None, store_dir: Path | None = None, now_fn=None,
                  on_event=None, control_poll_s: float = 2.0, real_enabled: bool = True,
-                 defer_worker: bool = False):
+                 defer_worker: bool = False, persist_real_intent=None):
         self.s, self.store, self.log = s, store, log
         self.now_fn = now_fn or (lambda: time.time() * 1000)
         self._emit = on_event
@@ -42,7 +42,8 @@ class ExecutionHub:
         self.real = (TradeBook("real", real_broker,
                                BookConfig(**base, confirm_each=s.real_confirm_each, real_costs=True), log=log,
                                store_dir=store_dir, on_event=self._emit, now_fn=self.now_fn,
-                               quote_fn=lambda k: self._quotes.get(k)) if real_broker else None)
+                               quote_fn=lambda k: self._quotes.get(k),
+                               persist_intent=persist_real_intent) if real_broker else None)
         self._connected = False
         self._real_snap = None
         self.real_on = False
@@ -84,6 +85,11 @@ class ExecutionHub:
         for doc in documents:
             if not isinstance(doc, dict):
                 continue
+            checkpoint = doc.get("submission_checkpoint") or {}
+            if checkpoint.get("updated_ms", 0) > (doc.get("updated_ms") or 0):
+                doc = checkpoint
+            else:
+                doc = {k: v for k, v in doc.items() if k != "submission_checkpoint"}
             events = doc.get("events") or ()
             self.real.restore_trade(doc)
             restored += 1
@@ -196,6 +202,9 @@ class ExecutionHub:
                 self.real.exit(t["id"], "mode changed before approval")
                 return
             if t and t["state"] == "approval":     # conditions may have changed while it waited
+                if self.now_fn() >= t["approval_expires_ms"] or not self._in_window(self.now_fn()):
+                    self.real.exit(t["id"], "approval expired or entry window closed")
+                    return
                 ok, why = self._may_enter(t)
                 if not ok:
                     self.real.exit(t["id"], why)
@@ -348,6 +357,8 @@ class ExecutionHub:
             return False, f"stopped for today: {halted}"
         if not self.real_on:
             return False, self.why_off or "real money is off"
+        if any(o.get("entry_pending") or o.get("pending_sell") for o in self.real.open_trades()):
+            return False, "a real order is unconfirmed; check the Groww app"
         cap = self.loss_cap()
         if self.real_net_today() <= -cap:
             return False, f"daily loss cap ₹{cap:,.0f} reached"
@@ -469,9 +480,10 @@ class ExecutionHub:
         for t in self.real.open_trades():
             exp[t["instrument"]] = exp.get(t["instrument"], 0) + self.real.held(t)
         try:
-            bad = {k: (v, self.real.broker.position(k)) for k, v in exp.items() if self.real.broker.position(k) != v}
+            seen = {k: self.real.broker.position(k) for k in exp}      # one position call per instrument
         except BrokerError:
             return
+        bad = {k: (v, seen[k]) for k, v in exp.items() if seen[k] != v}
         settling = any(t["state"] in ("entry", "exiting") for t in self.real.open_trades())
         if bad and not settling:
             self._mismatch += 1

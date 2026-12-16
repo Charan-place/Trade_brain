@@ -32,6 +32,7 @@ def test_local_callback_server_captures_code():
     assert out["code"] == "XYZ"
 
 
+@pytest.mark.skipif(__import__("os").name == "nt", reason="Windows has no Unix file modes; the deploy targets are Linux")
 def test_token_file_is_private(tmp_path):
     from tbrain.config import Settings
     s = Settings(secrets_dir=tmp_path / ".secrets")

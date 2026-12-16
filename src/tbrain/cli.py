@@ -60,7 +60,41 @@ def cmd_mongo(s: Settings, a) -> int:
 def cmd_web(s: Settings, a) -> int:
     import uvicorn
     from tbrain.web.app import create_app
-    uvicorn.run(create_app(s), host=a.host, port=a.port, log_level="warning")
+    options = {}
+    if a.hosted:
+        from tbrain.runtime_settings import DictSettings
+        from tbrain.web.state import DictStateSource
+
+        db, state = hosted_storage(s, a.state)
+        options = dict(db=db, state_source=DictStateSource(state), settings_store=DictSettings(state))
+    uvicorn.run(create_app(s, **options), host=a.host, port=a.port, log_level="warning")
+    return 0
+
+
+def hosted_storage(s: Settings, where: str = "local"):
+    """(db, live-state store) for `web --hosted` and `hosted-day`.
+
+    local (default): both processes run on the same machine and share the brain snapshot and dashboard controls
+    through files under TBRAIN_STATE_DIR (default <data dir>/hosted_state). mongo: they run on different machines."""
+    import os
+    from tbrain.storage.mongo import connect
+    from tbrain.web.state import LocalState, MongoState
+
+    s.require_private_owner()
+    if not s.mongodb_uri or not s.encryption_key:
+        raise RuntimeError("Hosted services require MONGODB_URI and TBRAIN_ENCRYPTION_KEY")
+    db = connect(s.mongodb_uri, s.mongodb_db)
+    if where == "mongo":
+        return db, MongoState(db, s.owner_email)
+    return db, LocalState(os.environ.get("TBRAIN_STATE_DIR") or (s.data_dir / "hosted_state"))
+
+
+def cmd_hosted_day(s: Settings, a) -> int:
+    from tbrain.web.hosted import run_hosted_day
+    from tbrain.web.tokens import TokenStore
+
+    db, state = hosted_storage(s, a.state)
+    print(run_hosted_day(s, state, tokens=TokenStore(db, s.encryption_key), log=lambda *a: print(*a, flush=True)))
     return 0
 
 
@@ -213,6 +247,11 @@ def main(argv: list[str] | None = None) -> int:
     x = sub.add_parser("web", help="hosted-style web app (Google sign-in, Upstox connect, live dashboard)")
     x.add_argument("--host", default="127.0.0.1")
     x.add_argument("--port", type=int, default=8765)
+    x.add_argument("--hosted", action="store_true", help="share live state and controls with `tbrain hosted-day`")
+    x.add_argument("--state", choices=("local", "mongo"), default="local",
+                   help="with --hosted: local files on this machine (default) or MongoDB (web and recorder apart)")
+    x = sub.add_parser("hosted-day", help="run today's recorder with the hosted Upstox sign-in (single-VM deployment)")
+    x.add_argument("--state", choices=("local", "mongo"), default="local", help="must match `web --hosted --state`")
     x = sub.add_parser("orderserver", help="Groww order server for the static-IP VM (HTTPS, signed requests only)")
     x.add_argument("--host", default="0.0.0.0")
     x.add_argument("--port", type=int, default=443)
@@ -223,7 +262,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return {"login": cmd_login, "check": cmd_check, "instruments": cmd_instruments, "probe": cmd_probe,
                 "record": cmd_record, "report": cmd_report, "ui": cmd_ui, "review": cmd_review, "backtest": cmd_backtest,
-                "mongo": cmd_mongo, "web": cmd_web, "orderserver": cmd_orderserver, "history": cmd_history}[a.cmd](s, a)
+                "mongo": cmd_mongo, "web": cmd_web, "hosted-day": cmd_hosted_day,
+                "orderserver": cmd_orderserver, "history": cmd_history}[a.cmd](s, a)
     except Exception as e:  # concise errors; no secrets are ever in messages
         print(f"error: {e}", file=sys.stderr)
         return 1

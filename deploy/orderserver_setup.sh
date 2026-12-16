@@ -5,10 +5,14 @@
 #   git clone <your repo> ~/trade_brain_algorithm && cd ~/trade_brain_algorithm
 #   bash deploy/orderserver_setup.sh <STATIC_IP>
 #
-# Then put the three secrets in ~/tbrain-orderserver/.env (the script creates it with placeholders)
+# Then fill the Groww credentials and client code in ~/tbrain-orderserver/.env
 # and run:  sudo systemctl restart tbrain-orderserver
 set -euo pipefail
-IP="${1:?usage: orderserver_setup.sh <STATIC_PUBLIC_IP>}"
+IP="${1:?usage: orderserver_setup.sh <STATIC_PUBLIC_IP|127.0.0.1>}"
+BIND=0.0.0.0
+if [ "$IP" = 127.0.0.1 ]; then
+  BIND=127.0.0.1
+fi
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 HOME_DIR="$HOME/tbrain-orderserver"
 mkdir -p "$HOME_DIR"; chmod 700 "$HOME_DIR"
@@ -18,7 +22,7 @@ sudo apt-get install -y python3-venv python3-pip openssl
 
 python3 -m venv "$HOME_DIR/venv"
 "$HOME_DIR/venv/bin/pip" install -q --upgrade pip
-"$HOME_DIR/venv/bin/pip" install -q "$REPO" growwapi "uvicorn[standard]"
+"$HOME_DIR/venv/bin/pip" install -q "$REPO[web]" 'growwapi==1.5.0'
 
 # Self-signed TLS cert for the static IP (the brain pins this exact cert; no CA needed).
 if [ ! -f "$HOME_DIR/cert.pem" ]; then
@@ -33,6 +37,11 @@ if [ ! -f "$HOME_DIR/.env" ]; then
   cat > "$HOME_DIR/.env" <<ENV
 GROWW_API_KEY=
 GROWW_API_SECRET=
+GROWW_EXPECTED_UCC=
+# Optional (percent). Stop-limit room below the trigger (0 = one tick). Exits as protected LIMIT orders
+# this far under Groww's bid instead of MARKET (set e.g. 3 only if Groww rejects MARKET orders on options).
+GROWW_STOP_LIMIT_BUFFER_PCT=0
+GROWW_EXIT_LIMIT_BUFFER_PCT=0
 TBRAIN_ORDER_SERVER_TOKEN=$(openssl rand -hex 32)
 ENV
 fi
@@ -47,7 +56,7 @@ Wants=network-online.target
 User=$USER
 WorkingDirectory=$HOME_DIR
 EnvironmentFile=$HOME_DIR/.env
-ExecStart=$HOME_DIR/venv/bin/tbrain orderserver --host 0.0.0.0 --port 8443 --cert $HOME_DIR/cert.pem --key $HOME_DIR/key.pem
+ExecStart=$HOME_DIR/venv/bin/tbrain orderserver --host $BIND --port 8443 --cert $HOME_DIR/cert.pem --key $HOME_DIR/key.pem
 Restart=always
 RestartSec=5
 NoNewPrivileges=true
@@ -63,10 +72,12 @@ sudo systemctl enable tbrain-orderserver
 
 echo
 echo "Done. Next:"
-echo "  1. nano $HOME_DIR/.env   -> fill GROWW_API_KEY and GROWW_API_SECRET (token is already generated)"
+echo "  1. nano $HOME_DIR/.env   -> fill GROWW_API_KEY, GROWW_API_SECRET and GROWW_EXPECTED_UCC (add it on upgrades)"
 echo "  2. sudo systemctl restart tbrain-orderserver && sudo systemctl status tbrain-orderserver --no-pager"
-echo "  3. Open TCP 8443 in the Lightsail firewall (Networking tab)."
-echo "  4. Copy these into the Modal secret 'tbrain-secrets':"
+if [ "$BIND" = 0.0.0.0 ]; then
+  echo "  3. Open TCP 8443 in the Lightsail firewall (Networking tab)."
+fi
+echo "  4. Copy these into this owner's Trade Brain deployment secrets:"
 echo "       TBRAIN_ORDER_SERVER_URL=https://$IP:8443"
 echo "       TBRAIN_ORDER_SERVER_TOKEN=<the value in $HOME_DIR/.env>"
 echo "       TBRAIN_ORDER_SERVER_CERT=<contents of $HOME_DIR/cert.pem, newlines as \\n>"

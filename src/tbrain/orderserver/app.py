@@ -16,10 +16,10 @@ import json
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from tbrain.execution.broker import BrokerError
+from tbrain.execution.broker import BrokerError, OrderSubmissionUnknown
 from tbrain.orderserver.signing import Verifier
 
-OPS = ("place", "cancel", "modify", "get", "position", "funds", "quote", "supports", "matches")
+OPS = ("place", "lookup", "cancel", "modify", "get", "position", "funds", "quote", "supports", "matches")
 
 
 def create_order_app(broker, secret: str, login=None, log=print) -> FastAPI:
@@ -60,9 +60,11 @@ def create_order_app(broker, secret: str, login=None, log=print) -> FastAPI:
         async with lock:
             try:
                 token = await asyncio.to_thread(login)
-                broker.connect(token)
+                await asyncio.to_thread(broker.connect, token)
+            except BrokerError as e:
+                return JSONResponse({"error": str(e)}, status_code=502)
             except Exception as e:  # noqa: BLE001
-                return JSONResponse({"error": f"Groww login failed: {str(e)[:200]}. Approve today's API access on "
+                return JSONResponse({"error": f"Groww login failed ({type(e).__name__}). Approve today's API access on "
                                               "Groww's API Keys page, then try again."}, status_code=502)
         log("[orders] Groww connected for today")
         return {"connected": True}
@@ -72,7 +74,8 @@ def create_order_app(broker, secret: str, login=None, log=print) -> FastAPI:
         _, err = await body_of(request)
         if err:
             return err
-        broker.disconnect()
+        async with lock:
+            broker.disconnect()
         log("[orders] Groww session deleted")
         return {"connected": False}
 
@@ -89,6 +92,9 @@ def create_order_app(broker, secret: str, login=None, log=print) -> FastAPI:
                     o = await asyncio.to_thread(broker.place, **{k: body.get(k) for k in
                                                                 ("ref", "instrument", "side", "qty", "kind", "price", "trigger")})
                     return {"order": o.to_json()}
+                if op == "lookup":
+                    o = await asyncio.to_thread(broker.lookup, body["ref"])
+                    return {"order": o.to_json() if o is not None else None}
                 if op in ("cancel", "get"):
                     o = await asyncio.to_thread(getattr(broker, op), body["order_id"])
                     return {"order": o.to_json()}
@@ -106,6 +112,8 @@ def create_order_app(broker, secret: str, login=None, log=print) -> FastAPI:
                     return {"ok": broker.supports(body["instrument"])}
                 ok, why = broker.matches(body["instrument"], body.get("call") or {})
                 return {"ok": ok, "why": why}
+        except OrderSubmissionUnknown as e:
+            return JSONResponse({"error": str(e), "submission_unknown": True}, status_code=503)
         except BrokerError as e:
             return JSONResponse({"error": str(e)[:300], "retry": True}, status_code=503)
         except KeyError as e:

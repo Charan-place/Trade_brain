@@ -14,14 +14,20 @@ Pieces
                Modal Dict "tbrain-state" -> the latest brain snapshot for the dashboard.
 - Secrets      Modal secret "tbrain-secrets" (see README "Deploy on Modal").
 """
+import os
+import re
 from pathlib import Path
 
 import modal
 
 ROOT = Path(__file__).resolve().parents[1]
 REGION = "ap-south"          # Mumbai: close to Upstox. Region pricing multiplier applies (see Modal pricing).
+INSTANCE = os.environ.get("TBRAIN_MODAL_INSTANCE", "")
+if INSTANCE and not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,23}", INSTANCE):
+    raise ValueError("TBRAIN_MODAL_INSTANCE must be 1–24 lowercase letters, digits or hyphens")
+SUFFIX = f"-{INSTANCE}" if INSTANCE else ""
 
-app = modal.App("trade-brain")
+app = modal.App(f"trade-brain{SUFFIX}")
 
 image = (
     modal.Image.debian_slim(python_version="3.12")
@@ -31,18 +37,28 @@ image = (
     .add_local_dir(ROOT / "src", remote_path="/root/src", ignore=["**/__pycache__/**"])
 )
 
-secrets = [modal.Secret.from_name("tbrain-secrets")]
-data = modal.Volume.from_name("tbrain-data", create_if_missing=True, version=2)
-state = modal.Dict.from_name("tbrain-state", create_if_missing=True)
+secrets = [modal.Secret.from_name(f"tbrain-secrets{SUFFIX}")]
+data = modal.Volume.from_name(f"tbrain-data{SUFFIX}", create_if_missing=True, version=2)
+state = modal.Dict.from_name(f"tbrain-state{SUFFIX}", create_if_missing=True)
+
+
+def load_settings(instance: str):
+    from tbrain.config import Settings
+
+    settings = Settings.load()
+    if instance:
+        settings.require_private_owner()
+        if settings.mongodb_db == "tbrain":
+            raise RuntimeError("Set MONGODB_DB to a dedicated database for this Modal instance")
+    return settings
 
 
 @app.function(image=image, secrets=secrets, volumes={"/data": data}, region=REGION,
               cpu=1.0, memory=2048, timeout=8 * 3600,
               schedule=modal.Cron("0 9 * * 1-5", timezone="Asia/Kolkata"))
 def record_day() -> str:
-    from tbrain.config import Settings
     from tbrain.web.hosted import run_hosted_day
-    why = run_hosted_day(Settings.load(), state, log=lambda *a: print(*a, flush=True))
+    why = run_hosted_day(load_settings(INSTANCE), state, log=lambda *a: print(*a, flush=True))
     print(f"[hosted] record_day finished: {why}", flush=True)
     data.commit()
     return why
@@ -52,11 +68,10 @@ def record_day() -> str:
 @modal.concurrent(max_inputs=50)
 @modal.asgi_app()
 def web():
-    from tbrain.config import Settings
     from tbrain.web.app import create_app
     from tbrain.web.state import DictStateSource
 
-    s = Settings.load()
+    s = load_settings(INSTANCE)
 
     def start_today(email: str) -> None:
         if email == s.owner_email:

@@ -6,9 +6,13 @@ Modal:  the recorder publishes a zlib-compressed snapshot into a modal.Dict abou
 """
 from __future__ import annotations
 
+import base64
 import json
+import os
+import tempfile
 import time
 import zlib
+from pathlib import Path
 
 STALE_S = 30
 
@@ -51,6 +55,82 @@ class DictStateSource:
             return decode(self.d.get(self.key)) or EMPTY
         except Exception:  # noqa: BLE001 - a read hiccup should show 'empty', not a 500
             return EMPTY
+
+
+def _to_json(v):
+    if isinstance(v, (bytes, bytearray)):
+        return {"__b64__": base64.b64encode(bytes(v)).decode()}
+    if isinstance(v, dict):
+        return {k: _to_json(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_to_json(x) for x in v]
+    return v
+
+
+def _from_json(v):
+    if isinstance(v, dict):
+        if set(v) == {"__b64__"}:
+            return base64.b64decode(v["__b64__"])
+        return {k: _from_json(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_from_json(x) for x in v]
+    return v
+
+
+class LocalState:
+    """Dict-like store shared by the web app and the recorder on ONE machine (the single-VM deployment).
+
+    One file per key, replaced atomically, so a reader never sees half a write. Same interface as the Modal Dict
+    (get / item assignment), so DictStateSource, make_dict_publisher and DictSettings work unchanged. Keeps the
+    once-a-second brain snapshot on local disk instead of sending it to a database."""
+
+    def __init__(self, root):
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.root, 0o700)
+        except OSError:
+            pass
+
+    def _path(self, key: str) -> Path:
+        safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in key)
+        return self.root / f"{safe}.json"
+
+    def get(self, key: str, default=None):
+        try:
+            with self._path(key).open(encoding="utf-8") as f:
+                return _from_json(json.load(f))
+        except FileNotFoundError:
+            return default
+
+    def __setitem__(self, key: str, value) -> None:
+        path = self._path(key)
+        fd, tmp = tempfile.mkstemp(dir=self.root, prefix=f".{path.stem}.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(_to_json(value), f, separators=(",", ":"), default=str)
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+
+class MongoState:
+    """Shared recorder snapshots and dashboard controls when the web app and recorder run on different machines."""
+
+    def __init__(self, db, owner_email: str):
+        self.collection = db["hosted_state"]
+        self.owner_email = owner_email
+
+    def get(self, key: str):
+        row = self.collection.find_one({"_id": f"{self.owner_email}:{key}"}, {"value": 1})
+        return row["value"] if row is not None else None
+
+    def __setitem__(self, key: str, value: dict) -> None:
+        self.collection.update_one({"_id": f"{self.owner_email}:{key}"}, {"$set": {"value": value}}, upsert=True)
 
 
 def make_dict_publisher(d, key: str = "state", every_s: float = 1.0, log=print):

@@ -3,7 +3,7 @@
 Method and constant names come from the installed `growwapi` package (GrowwAPI.place_order, modify_order,
 cancel_order, get_order_detail, get_order_status_by_reference, get_position_for_trading_symbol,
 get_available_margin_details, get_quote, SEGMENT_FNO, EXCHANGE_NSE/BSE, PRODUCT_MIS, ORDER_TYPE_LIMIT/MARKET/
-STOP_LOSS_MARKET, TRANSACTION_TYPE_BUY/SELL, VALIDITY_DAY) and Groww's API docs (order statuses, response fields).
+STOP_LOSS, TRANSACTION_TYPE_BUY/SELL, VALIDITY_DAY) and Groww's API docs (order statuses, response fields).
 
 Safety:
   * Contracts are mapped by EXCHANGE TOKEN (the number in Upstox's key, e.g. NSE_FO|35003) and double-checked
@@ -17,9 +17,11 @@ from __future__ import annotations
 import hashlib
 import threading
 import time
-from datetime import date, datetime
+from datetime import date
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
 
-from tbrain.execution.broker import CANCELLED, FILLED, OPEN, REJECTED, BrokerError, Order
+from tbrain.execution.broker import CANCELLED, FILLED, OPEN, REJECTED, BrokerError, Order, OrderSubmissionUnknown
+from tbrain.timeutil import now_ist
 
 # Groww order_status -> our status (docs: Annexures > Order Status)
 _DONE_FILLED = {"EXECUTED", "COMPLETED", "DELIVERY_AWAITED"}
@@ -32,10 +34,22 @@ def groww_ref(ref: str) -> str:
     return "TB" + hashlib.sha1(ref.encode()).hexdigest()[:16].upper()
 
 
+def _code(e: Exception) -> str:
+    return str(getattr(e, "code", "") or "").upper()
+
+
 def _is_not_found(e: Exception) -> bool:
-    """growwapi turns HTTP 404 into GrowwAPINotFoundException (code "404"). For an order-reference lookup that
-    means 'no order with this reference yet' - the normal case for every new order."""
-    return type(e).__name__ == "GrowwAPINotFoundException" or str(getattr(e, "code", "")) == "404"
+    """'No order with this reference yet' - the normal case for every new order.
+
+    Groww answers with {"status": "FAILURE", "error": {"code": "GA004", "message": "Requested entity does not
+    exist"}}; growwapi checks the FAILURE body before the HTTP status, so this arrives as GrowwAPIException with
+    code "GA004". A bare HTTP 404 (GrowwAPINotFoundException, code "404") means the same."""
+    return type(e).__name__ == "GrowwAPINotFoundException" or _code(e) in ("404", "GA004")
+
+
+def _is_duplicate_ref(e: Exception) -> bool:
+    """GA007 "Duplicate order reference id": an earlier attempt with this reference already reached Groww."""
+    return _code(e) == "GA007"
 
 
 def _payload(r):
@@ -44,12 +58,59 @@ def _payload(r):
     return r or {}
 
 
+def _tick_size(row) -> Decimal:
+    try:
+        tick = Decimal(str(row["tick_size"]))
+        if tick.is_finite() and tick > 0:
+            return tick
+    except (InvalidOperation, KeyError):
+        pass
+    raise BrokerError("Groww instrument tick size is missing or invalid")
+
+
+def _stop_limit(row, side, trigger, buffer_pct: float = 0.0):
+    """(limit price, trigger) for a protective SELL stop-limit. The limit sits one tick below the trigger, or
+    buffer_pct below it when configured (more room to fill after a fast drop), never below one tick."""
+    tick = _tick_size(row)
+    try:
+        trigger = Decimal(str(trigger))
+        if trigger.is_finite() and side == "SELL":
+            trigger = (trigger / tick).to_integral_value(rounding=ROUND_CEILING) * tick
+            if trigger > tick:
+                limit = trigger - tick
+                if buffer_pct > 0:
+                    room = trigger * Decimal(str(buffer_pct)) / 100
+                    limit = min(limit, ((trigger - room) / tick).to_integral_value(rounding=ROUND_FLOOR) * tick)
+                return float(max(limit, tick)), float(trigger)
+    except InvalidOperation:
+        pass
+    raise BrokerError("Groww protective sell requires a trigger above one tick")
+
+
+def _protected_sell_price(row, ref_price, buffer_pct: float) -> float:
+    """A marketable SELL limit: buffer_pct under the current bid, on the tick grid, never below one tick."""
+    tick = _tick_size(row)
+    try:
+        px = Decimal(str(ref_price))
+    except InvalidOperation:
+        px = Decimal(0)
+    if not px.is_finite() or px <= 0:
+        raise BrokerError("no live Groww price to protect the exit order")
+    limit = (px * (1 - Decimal(str(buffer_pct)) / 100) / tick).to_integral_value(rounding=ROUND_FLOOR) * tick
+    return float(max(limit, tick))
+
+
 class GrowwBroker:
     name = "groww"
 
     def __init__(self, api_factory, instruments: list[dict] | None = None, log=print, product: str | None = None,
-                 cache_ms: float = 700):
-        """api_factory(access_token) -> GrowwAPI-like client. `instruments` = rows of Groww's instrument CSV."""
+                 cache_ms: float = 700, expected_ucc: str = "", stop_limit_buffer_pct: float = 0.0,
+                 exit_limit_buffer_pct: float = 0.0):
+        """api_factory(access_token) -> GrowwAPI-like client. `instruments` = rows of Groww's instrument CSV.
+
+        stop_limit_buffer_pct: how far below the trigger a protective stop's limit may fill (0 = one tick).
+        exit_limit_buffer_pct: 0 = exits go as MARKET orders; > 0 = exits go as LIMIT orders this far under
+        Groww's bid (use it if Groww rejects MARKET orders on options; the book re-prices unfilled exits)."""
         self.api_factory, self.log = api_factory, log
         self.api = None
         self.session_day: date | None = None
@@ -59,18 +120,32 @@ class GrowwBroker:
         self._lock = threading.RLock()
         self.cache_ms = cache_ms
         self.product = product
+        self.expected_ucc = expected_ucc
+        self.stop_limit_buffer_pct = max(0.0, float(stop_limit_buffer_pct or 0))
+        self.exit_limit_buffer_pct = max(0.0, float(exit_limit_buffer_pct or 0))
+        self.exchanges = None
         if instruments:
             self.load_instruments(instruments)
 
     # ------------------------------------------------------------------ session
     @property
     def connected(self) -> bool:
-        return self.api is not None and self.session_day == datetime.now().date()
+        return self.api is not None and self.session_day == now_ist().date()
 
     def connect(self, access_token: str) -> None:
-        self.api = self.api_factory(access_token)
-        self.session_day = datetime.now().date()
-        self.product = self.product or self.api.PRODUCT_MIS
+        api = self.api_factory(access_token)
+        if self.expected_ucc:
+            profile = _payload(api.get_user_profile(timeout=8))
+            if str(profile.get("ucc") or "") != self.expected_ucc:
+                raise BrokerError("Groww client code does not match GROWW_EXPECTED_UCC")
+            if "FNO" not in (profile.get("active_segments") or []):
+                raise BrokerError("F&O is not enabled on the Groww account")
+            self.exchanges = {ex for ex in ("NSE", "BSE") if profile.get(f"{ex.lower()}_enabled") is True}
+            if not self.exchanges:
+                raise BrokerError("NSE and BSE are disabled on the Groww account")
+        self.product = self.product or api.PRODUCT_MIS
+        self.api = api
+        self.session_day = now_ist().date()
 
     def disconnect(self) -> None:
         self.api, self.session_day = None, None
@@ -101,6 +176,12 @@ class GrowwBroker:
         r = self.row(instrument)
         if r is None:
             return False, "contract not found on Groww"
+        if self.exchanges is not None and str(r["exchange"]).upper() not in self.exchanges:
+            return False, "exchange is not enabled on the Groww account"
+        try:
+            _tick_size(r)
+        except BrokerError as e:
+            return False, str(e)
         try:
             strike = float(r.get("strike_price"))
         except (TypeError, ValueError):
@@ -134,6 +215,8 @@ class GrowwBroker:
             r = self.row(instrument)
             if r is None:
                 raise BrokerError(f"contract {instrument} not mapped on Groww")
+            if self.exchanges is not None and str(r["exchange"]).upper() not in self.exchanges:
+                raise BrokerError("exchange is not enabled on the Groww account")
             lot = int(float(r.get("lot_size") or 1))
             if qty <= 0 or qty % lot:
                 raise BrokerError(f"quantity {qty} is not a whole number of lots ({lot})")
@@ -142,38 +225,70 @@ class GrowwBroker:
                 raise BrokerError(f"quantity {qty} reaches the freeze limit {freeze}")
             gref = groww_ref(ref)
             api = self.api
-            try:                                           # idempotency: did an earlier attempt already reach Groww?
-                prev = _payload(api.get_order_status_by_reference(segment=api.SEGMENT_FNO, order_reference_id=gref))
-            except Exception as e:  # noqa: BLE001
-                if not _is_not_found(e):
-                    # timeout, rate limit, auth, Groww FAILURE reply...: we can't tell whether an earlier attempt
-                    # reached Groww, so refuse rather than risk a duplicate order (the trade is skipped upstream).
-                    raise BrokerError(f"could not verify order reference {gref!r} before placing: "
-                                      f"{type(e).__name__}: {str(e)[:160]}") from None
-                prev = {}                                  # 404 = no order with this reference yet: safe to place
-            if prev.get("groww_order_id"):
-                return self._refresh(prev["groww_order_id"], ref, instrument, side, qty, kind, price, trigger, force=True)
+            prev = self.lookup(ref)
+            if prev is not None:
+                return prev
             order_type = {"LIMIT": api.ORDER_TYPE_LIMIT, "MARKET": api.ORDER_TYPE_MARKET,
-                          "SL_M": api.ORDER_TYPE_STOP_LOSS_MARKET}[kind]
+                          "SL_M": api.ORDER_TYPE_STOP_LOSS}[kind]
+            if kind == "SL_M":
+                price, trigger = _stop_limit(r, side, trigger, self.stop_limit_buffer_pct)
+            elif kind == "MARKET" and side == "SELL" and self.exit_limit_buffer_pct > 0:
+                q = self.quote(instrument) or {}
+                price = _protected_sell_price(r, q.get("bp1") or q.get("ltp"), self.exit_limit_buffer_pct)
+                order_type = api.ORDER_TYPE_LIMIT        # our record keeps kind "MARKET": it is an exit at market
             try:
                 resp = _payload(api.place_order(
                     validity=api.VALIDITY_DAY, exchange=self._ex(instrument), order_type=order_type, product=self.product,
                     quantity=int(qty), segment=api.SEGMENT_FNO, trading_symbol=r["trading_symbol"],
                     transaction_type=api.TRANSACTION_TYPE_BUY if side == "BUY" else api.TRANSACTION_TYPE_SELL,
-                    order_reference_id=gref, price=float(price) if kind == "LIMIT" and price is not None else 0.0,
+                    order_reference_id=gref, price=float(price) if price is not None else 0.0,
                     trigger_price=float(trigger) if kind == "SL_M" and trigger is not None else None, timeout=8))
             except Exception as e:  # noqa: BLE001
-                raise BrokerError(f"place failed: {type(e).__name__}: {str(e)[:160]}") from None
+                if _is_duplicate_ref(e):                 # an earlier attempt already reached Groww: use that order
+                    prev = self.lookup(ref)
+                    if prev is not None:
+                        return prev
+                raise OrderSubmissionUnknown(f"Groww did not confirm submission: {type(e).__name__}") from None
             oid = resp.get("groww_order_id")
             if not oid:
+                if str(resp.get("order_status") or "").upper() not in _DONE_REJECTED:
+                    raise OrderSubmissionUnknown("Groww replied without an order ID or a terminal rejection")
                 o = Order(id=f"rej:{gref}", ref=ref, instrument=instrument, side=side, qty=qty, kind=kind, price=price,
                           trigger=trigger, status=REJECTED, reason=str(resp.get("remark") or resp)[:160],
                           placed_ms=time.time() * 1000, updated_ms=time.time() * 1000)
                 self._orders[o.id] = o
                 return o
-            return self._refresh(oid, ref, instrument, side, qty, kind, price, trigger, force=True)
+            try:
+                return self._refresh(oid, ref, instrument, side, qty, kind, price, trigger, force=True)
+            except BrokerError:
+                # The ID was acknowledged. Keep it so the caller can poll or cancel the order.
+                return self._orders[oid]
 
-    def _refresh(self, oid, ref, instrument, side, qty, kind, price, trigger, force=False) -> Order:
+    def lookup(self, ref: str) -> Order | None:
+        with self._lock:
+            self._need()
+            gref = groww_ref(ref)
+            try:
+                prev = _payload(self.api.get_order_status_by_reference(
+                    segment=self.api.SEGMENT_FNO, order_reference_id=gref, timeout=8))
+            except Exception as e:  # noqa: BLE001
+                if _is_not_found(e):
+                    return None
+                raise BrokerError(f"could not verify order reference {gref!r}: {type(e).__name__}") from None
+            if not prev.get("groww_order_id"):
+                raise BrokerError(f"could not verify order reference {gref!r}: missing Groww order ID")
+            return self.get(prev["groww_order_id"])
+
+    def _order_detail(self, oid):
+        try:
+            details = _payload(self.api.get_order_detail(segment=self.api.SEGMENT_FNO, groww_order_id=oid, timeout=8))
+        except Exception as e:  # noqa: BLE001
+            raise BrokerError(f"order status failed: {type(e).__name__}") from None
+        if not details.get("order_status"):
+            raise BrokerError("Groww order detail is missing order status")
+        return details
+
+    def _refresh(self, oid, ref, instrument, side, qty, kind, price, trigger, force=False, details=None) -> Order:
         o = self._orders.get(oid)
         if o is None:
             o = Order(id=oid, ref=ref, instrument=instrument, side=side, qty=int(qty), kind=kind, price=price,
@@ -184,10 +299,7 @@ class GrowwBroker:
             return o
         if not force and now - self._fetched.get(oid, 0) < self.cache_ms:
             return o
-        try:
-            d = _payload(self.api.get_order_detail(segment=self.api.SEGMENT_FNO, groww_order_id=oid, timeout=8))
-        except Exception as e:  # noqa: BLE001
-            raise BrokerError(f"order status failed: {type(e).__name__}: {str(e)[:160]}") from None
+        d = details if details is not None else self._order_detail(oid)
         self._fetched[oid] = now
         st = str(d.get("order_status") or "").upper()
         filled = int(d.get("filled_quantity") or 0)
@@ -211,16 +323,26 @@ class GrowwBroker:
 
     def get(self, order_id: str) -> Order:
         with self._lock:
-            o = self._orders[order_id]
             if order_id.startswith("rej:"):
-                return o
+                return self._orders.get(order_id) or Order(order_id, "", "", "", 0, "", status=REJECTED)
             self._need()
+            o = self._orders.get(order_id)
+            if o is None:
+                details = self._order_detail(order_id)
+                exchange = str(details.get("exchange") or "").upper()
+                symbol = details.get("trading_symbol")
+                instrument = next((f"{ex}_FO|{token}" for (ex, token), row in self._rows_by_token.items()
+                                   if ex == exchange and row["trading_symbol"] == symbol), "")
+                kind = {"SL": "SL_M", "SL_M": "SL_M"}.get(details.get("order_type"), details.get("order_type"))
+                return self._refresh(order_id, details.get("order_reference_id") or "", instrument,
+                                     details["transaction_type"], details["quantity"], kind,
+                                     details.get("price"), details.get("trigger_price"), details=details)
             return self._refresh(order_id, o.ref, o.instrument, o.side, o.qty, o.kind, o.price, o.trigger)
 
     def cancel(self, order_id: str) -> Order:
         with self._lock:
             self._need()
-            o = self._orders[order_id]
+            o = self.get(order_id)
             if o.status != OPEN:
                 return o
             try:
@@ -232,12 +354,15 @@ class GrowwBroker:
     def modify(self, order_id: str, *, price: float | None = None, trigger: float | None = None) -> Order:
         with self._lock:
             self._need()
-            o = self._orders[order_id]
+            o = self.get(order_id)
             if o.status != OPEN:
                 return o
             api = self.api
             order_type = {"LIMIT": api.ORDER_TYPE_LIMIT, "MARKET": api.ORDER_TYPE_MARKET,
-                          "SL_M": api.ORDER_TYPE_STOP_LOSS_MARKET}[o.kind]
+                          "SL_M": api.ORDER_TYPE_STOP_LOSS}[o.kind]
+            if o.kind == "SL_M":
+                price, trigger = _stop_limit(self.row(o.instrument) or {}, o.side,
+                                             trigger if trigger is not None else o.trigger, self.stop_limit_buffer_pct)
             try:
                 api.modify_order(order_type=order_type, segment=api.SEGMENT_FNO, groww_order_id=order_id,
                                  quantity=o.qty - o.filled_qty, price=price, trigger_price=trigger, timeout=8)
@@ -262,7 +387,9 @@ class GrowwBroker:
             except Exception as e:  # noqa: BLE001
                 raise BrokerError(f"positions failed: {type(e).__name__}: {str(e)[:160]}") from None
             rows = p.get("positions") if isinstance(p, dict) else None
-            return int(sum(float(x.get("quantity") or 0) for x in (rows or [])))
+            if not isinstance(rows, list):
+                raise BrokerError("Groww position response is missing positions")
+            return sum(int(x["quantity"]) for x in rows if x.get("product") == self.product)
 
     def funds(self) -> float | None:
         with self._lock:

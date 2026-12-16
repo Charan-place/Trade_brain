@@ -341,9 +341,8 @@ Each morning tap **Connect Upstox** (Upstox tokens expire daily) → the brain s
 day; per-mode session results and modeled trades are archived in MongoDB. Owner-only real execution follows the
 selected mode when explicitly enabled.
 
-**Cost:** Modal's Starter plan includes $30/month of free credit; ~7 h/day on 1 CPU + 2 GB in Mumbai is estimated at
-roughly $11–17/month from Modal's published per-second prices (check the Modal dashboard for real usage; Volume
-storage for ticks is extra).
+**Cost.** Modal Starter includes $30/month of compute credits. Use your Modal billing dashboard to compare the actual
+cost of the recorder and dashboard with the [single-VM option](docs/GROWW_DEPLOYMENT.md#single-vm). [Modal pricing](https://modal.com/pricing)
 
 ### One-time setup
 1. **MongoDB Atlas** — section 12.
@@ -401,37 +400,17 @@ Groww is connected today, it is before 15:15, the daily loss cap is not hit, the
 (token, strike, expiry, CE/PE, lot), Groww's ask is within 1% of Upstox's, and the margin covers the order.
 Otherwise the real leg is skipped with a reason; paper goes on.
 
-**Orders.** Entry is a LIMIT at `min(ask, zone top)` (never chases; missed after 20 s). A safety SL-M rests at the broker, no
-further than the trade's share of the daily loss cap allows (close to the call's stop; moved to entry after T1). Exits follow the signal: cancel the stop, then sell at MARKET, never more than you hold.
-15:20 squares off everything. Positions are checked against Groww every 5 s; two mismatches in a row turn real off.
+**Orders.** Entry is a LIMIT at `min(ask, zone top)` and a cancellation is requested after the entry timeout. Groww options
+use a protective sell stop-limit with a limit one exchange tick below its trigger. A gap through the limit can leave the position
+open. Signal and manual exits cancel the protective order before submitting a MARKET sell for the remaining position. The recorder
+requests square-off at 15:20 IST. Verify that both positions and working orders are cleared in Groww.
 
 **Turning off** is one click: open real trades are sold at the current price, then Groww is disconnected until you
 connect again. **STOP real trading for today**, reaching the loss cap, or a stop order that cannot be placed do the
 same and also lock the switch until the next day. *Exit* / *Exit all* buttons close real trades early.
 
-### Why a separate VM
-SEBI's retail-algo rules (from 1 Apr 2026) need orders to come from a **static IP whitelisted with the broker**.
-Modal's IPs change, so a small VM with a fixed IP places the orders; Modal still runs the brain and the website.
-
-### One-time setup
-1. **VM**: AWS Lightsail → Mumbai → Ubuntu 24.04 → $7 plan. Networking → attach a **static IP**; firewall → add TCP 8443.
-2. **Groww**: subscribe to the Trading API, create an API key + secret, add the VM's static IP to the key.
-3. On the VM: `git clone <repo> ~/trade_brain_algorithm && cd ~/trade_brain_algorithm && bash deploy/orderserver_setup.sh <STATIC_IP>`
-4. `nano ~/tbrain-orderserver/.env` → fill `GROWW_API_KEY`, `GROWW_API_SECRET` (the token is generated for you), then
-   `sudo systemctl restart tbrain-orderserver`.
-5. Add `TBRAIN_ORDER_SERVER_URL`, `TBRAIN_ORDER_SERVER_TOKEN`, `TBRAIN_ORDER_SERVER_CERT` (printed by the script) to the
-   Modal secret `tbrain-secrets`, then `modal deploy deploy/modal_app.py`.
-
-Groww keys live only on the VM. Every request from Modal is HMAC-signed (30 s window, no replays) over TLS pinned to
-the VM's own certificate.
-
-### Daily use
-1. Approve today's access on Groww's **API Keys** page.
-2. Dashboard → Real money card → **Connect Groww**.
-3. Type `yes use my real money` → **Turn on**. Adjust the loss cap if you like.
-4. With *confirm each* on, press **Approve** on each real entry within 45 s.
-
-Suggested rollout: two weeks of paper only → real at 1 lot with confirm-each → automatic.
+Follow the [Groww deployment guide](docs/GROWW_DEPLOYMENT.md) to connect your account, give a second account its own
+dashboard and order server, or host the dashboard and recorder on a Linux VM.
 
 ---
 

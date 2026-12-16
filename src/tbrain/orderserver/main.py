@@ -1,6 +1,7 @@
 """Run the order server on the static-IP VM:  tbrain orderserver --cert ... --key ...
 
-Reads its own .env (GROWW_API_KEY, GROWW_API_SECRET, TBRAIN_ORDER_SERVER_TOKEN). Downloads Groww's
+Reads its own .env (GROWW_API_KEY, GROWW_API_SECRET, GROWW_EXPECTED_UCC, TBRAIN_ORDER_SERVER_TOKEN, and optionally
+GROWW_STOP_LIMIT_BUFFER_PCT / GROWW_EXIT_LIMIT_BUFFER_PCT). Downloads Groww's
 instrument list at start (and again each morning when you reconnect) so contracts map by exchange token.
 """
 from __future__ import annotations
@@ -35,13 +36,41 @@ def build(env: dict | None = None, rows: list[dict] | None = None, log=print):
     secret = env.get("TBRAIN_ORDER_SERVER_TOKEN", "")
     if len(secret) < 32:
         raise RuntimeError("TBRAIN_ORDER_SERVER_TOKEN must be set (32+ random characters, same value as on Modal)")
+    expected_ucc = env.get("GROWW_EXPECTED_UCC", "").strip()
+    if not expected_ucc:
+        raise RuntimeError("GROWW_EXPECTED_UCC must be set to the Groww account's client code")
 
     def api_factory(token):
         from growwapi import GrowwAPI
         return GrowwAPI(token)
 
-    broker = GrowwBroker(api_factory, rows if rows is not None else load_groww_rows(), log=log)
-    login = groww_login_from_env(env)
+    from tbrain.timeutil import now_ist
+
+    def pct(name: str) -> float:
+        raw = env.get(name, "").strip()
+        try:
+            v = float(raw) if raw else 0.0
+        except ValueError:
+            raise RuntimeError(f"{name} must be a number (percent)") from None
+        if not 0 <= v <= 20:
+            raise RuntimeError(f"{name} must be between 0 and 20 (percent)")
+        return v
+
+    broker = GrowwBroker(api_factory, rows if rows is not None else load_groww_rows(), log=log,
+                         expected_ucc=expected_ucc, stop_limit_buffer_pct=pct("GROWW_STOP_LIMIT_BUFFER_PCT"),
+                         exit_limit_buffer_pct=pct("GROWW_EXIT_LIMIT_BUFFER_PCT"))
+    instruments_day = now_ist().date()
+    login_with_key = groww_login_from_env(env)
+
+    def login():
+        nonlocal instruments_day
+        token = login_with_key()
+        today = now_ist().date()
+        if rows is None and today != instruments_day:
+            broker.load_instruments(load_groww_rows())
+            instruments_day = today
+        return token
+
     return create_order_app(broker, secret, login=login, log=log), broker
 
 

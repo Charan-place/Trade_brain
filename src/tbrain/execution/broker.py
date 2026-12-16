@@ -20,6 +20,10 @@ class BrokerError(RuntimeError):
     """Transient broker/network problem: the caller retries (refs keep retries idempotent)."""
 
 
+class OrderSubmissionUnknown(BrokerError):
+    """The request may have reached the broker. Reconcile by reference before taking further action."""
+
+
 def tick_up(p: float) -> float:
     return round(math.ceil(round(p / TICK, 6)) * TICK, 2)
 

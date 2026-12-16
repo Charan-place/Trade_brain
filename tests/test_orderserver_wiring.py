@@ -85,7 +85,9 @@ def test_order_server_build_needs_a_long_token_and_serves_signed_status():
     from tbrain.orderserver.main import build
     with pytest.raises(RuntimeError):
         build(env={"TBRAIN_ORDER_SERVER_TOKEN": "short"}, rows=[])
-    app, broker = build(env={"TBRAIN_ORDER_SERVER_TOKEN": SECRET}, rows=[], log=lambda *a: None)
+    with pytest.raises(RuntimeError, match="GROWW_EXPECTED_UCC"):
+        build(env={"TBRAIN_ORDER_SERVER_TOKEN": SECRET}, rows=[])
+    app, broker = build(env={"TBRAIN_ORDER_SERVER_TOKEN": SECRET, "GROWW_EXPECTED_UCC": "123456"}, rows=[], log=lambda *a: None)
     tc = TestClient(app)
     assert tc.get("/healthz").status_code == 200
     assert tc.get("/status").status_code == 401                    # unsigned is refused
@@ -113,3 +115,12 @@ def test_offline_status_reports_unreachable_order_server(monkeypatch):
     monkeypatch.setenv("TBRAIN_ORDER_SERVER_TOKEN", SECRET)
     st = offline_real_status(Settings.load(), DictSettings({}))
     assert st["configured"] is True and st["connected"] is False and "not reachable" in (st["note"] or "")
+
+
+def test_order_server_certificate_can_come_from_a_file(tmp_path, monkeypatch):
+    from tbrain import config
+    pem = "-----BEGIN CERTIFICATE-----\nabc\n-----END CERTIFICATE-----\n"
+    (tmp_path / "cert.pem").write_text(pem, encoding="utf-8")
+    assert config._order_server_cert({"TBRAIN_ORDER_SERVER_CERT_FILE": str(tmp_path / "cert.pem")}) == pem
+    inline = "-----BEGIN CERTIFICATE-----\\nxyz\\n-----END CERTIFICATE-----"
+    assert config._order_server_cert({"TBRAIN_ORDER_SERVER_CERT": inline}).count("\n") == 2   # inline wins

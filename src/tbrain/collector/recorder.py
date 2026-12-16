@@ -215,6 +215,7 @@ class Recorder:
                                     real_broker=self.real_broker if real_enabled else None, real_enabled=real_enabled,
                                     store_dir=self.s.data_dir / "exec",
                                     on_event=(self.sink.on_exec_event if self.sink else None),
+                                    persist_real_intent=(self.sink.persist_exec_intent if self.sink else None),
                                     defer_worker=bool(self.real_broker and getattr(self.real_broker, "remote", False)))
             if self.sink and self.hub.real is not None:
                 try:

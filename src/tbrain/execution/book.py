@@ -16,12 +16,18 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from tbrain.execution.broker import CANCELLED, DONE, FILLED, OPEN, REJECTED, BrokerError, tick_down, tick_up
+from tbrain.execution.broker import CANCELLED, DONE, FILLED, OPEN, REJECTED, BrokerError, OrderSubmissionUnknown, tick_down, tick_up
 from tbrain.signals.engine import real_cost_per_lot
 from tbrain.timeutil import IST
 
 ACTIVE = ("approval", "entry", "open", "exiting")
 STOP_ATTEMPTS = 3
+# Real only. An order whose submission was not confirmed and that Groww still does not know by its reference this
+# long after it was sent never reached Groww: give up on it (entry) or send it again under the same reference (sell).
+UNCONFIRMED_GIVE_UP_MS = 60_000
+EXIT_REPRICE_MS = 8_000          # an exit order still working after this long is cancelled and sent again at a fresh price
+EXIT_REJECT_BACKOFF_MS = 10_000  # wait between exit attempts after the broker rejected one
+EXIT_REJECT_ALERT = 3            # this many rejected exits in a row stops real trading for the day (with an alert)
 
 
 @dataclass
@@ -39,7 +45,7 @@ class BookConfig:
 
 class TradeBook:
     def __init__(self, name: str, broker, cfg: BookConfig | None = None, log=print, store_dir: Path | None = None,
-                 on_event=None, now_fn=None, quote_fn=None):
+                 on_event=None, now_fn=None, quote_fn=None, persist_intent=None):
         self.name, self.broker, self.cfg, self.log = name, broker, cfg or BookConfig(), log
         self.quote_fn = quote_fn          # where live prices come from (real: the brain's own feed, never a network call)
         self.now_fn = now_fn or (lambda: time.time() * 1000)
@@ -47,6 +53,7 @@ class TradeBook:
         self.orders_today = 0
         self.store = (Path(store_dir) / f"{name}.jsonl") if store_dir else None
         self.on_event = on_event
+        self.persist_intent = persist_intent
         self.errors = 0
         self.stop_failed: str | None = None   # set when a filled position could not be protected
         # Real broker orders outlive the recorder process and must be resumed. PaperBroker's
@@ -202,21 +209,44 @@ class TradeBook:
         ask = q.get("ap1")
         hi = (t["zone"] or [None, None])[1] or t["signal_entry"]
         limit = tick_up(min(ask, hi) if ask and hi else (ask or hi))
+        if self.name == "real" and hasattr(self.broker, "lookup"):
+            # Persist the intent before sending any real BUY. A restart can recover it by reference.
+            t.update(state="entry", entry_limit=limit, entry_pending=True, entry_submit_ms=self.now_fn())
+            self._rec(t, "entry_submitting", limit=limit)
         try:
+            if t.get("entry_pending") and self.persist_intent:
+                try:
+                    self.persist_intent(t)
+                except Exception as e:  # noqa: BLE001
+                    raise BrokerError(f"could not save the real entry before submission: {type(e).__name__}") from e
             o = self.broker.place(ref=f"{t['id']}:E", instrument=t["instrument"], side="BUY", qty=t["qty"],
                                   kind="LIMIT", price=limit)
+        except OrderSubmissionUnknown as e:
+            if t.get("entry_pending"):
+                self._err(t, e)
+                self._rec(t, "entry_unconfirmed")
+                return
+            raise
         except BrokerError as e:
+            if t.get("entry_pending"):
+                t["entry_pending"] = False
             t["state"], t["reason"] = "skipped", f"broker error: {e}"
             self._rec(t, "skipped", reason=t["reason"])
             return
-        self.orders_today += 1
-        t["entry_order"], t["state"], t["entry_limit"] = o.id, "entry", limit
-        self._rec(t, "entry_sent", limit=limit, order=o.to_json())
+        t["state"] = "entry"
+        self._record_entry(t, o, limit)
         if o.status == REJECTED:
             t["state"], t["reason"] = "skipped", f"entry rejected: {o.reason}"
             self._rec(t, "skipped", reason=t["reason"])
         else:
             self._sync(t)
+
+    def _record_entry(self, t: dict, o, limit: float) -> None:
+        if t.get("entry_pending"):
+            t["entry_pending"] = False
+        self.orders_today += 1
+        t["entry_order"], t["entry_limit"] = o.id, limit
+        self._rec(t, "entry_sent", limit=limit, order=o.to_json())
 
     def exit(self, trade_id: str, reason: str) -> dict | None:
         t = self.trades.get(trade_id)
@@ -227,7 +257,7 @@ class TradeBook:
             t["state"], t["reason"] = "skipped", f"not approved ({reason})"
             self._rec(t, "skipped", reason=t["reason"])
             return t
-        if t["state"] == "entry":
+        if t["state"] == "entry" and t["entry_order"]:
             try:
                 self.broker.cancel(t["entry_order"])
             except BrokerError as e:
@@ -251,14 +281,14 @@ class TradeBook:
                 continue
             if t["state"] == "entry" and now_ms - t["created_ms"] >= self.cfg.entry_timeout_s * 1000:
                 self._sync(t)
-                if t["state"] == "entry":
+                if t["state"] == "entry" and t["entry_order"]:
                     try:
                         self.broker.cancel(t["entry_order"])
                     except BrokerError as e:
                         self._err(t, e)
                         continue
                     self._sync(t)
-                    if t["state"] == "entry" and t["filled_qty"] == 0:
+                    if self.name == "paper" and t["state"] == "entry" and t["filled_qty"] == 0:
                         t["state"], t["reason"] = "missed", "entry not filled in time (no chasing)"
                         self._rec(t, "missed")
                     continue
@@ -266,6 +296,26 @@ class TradeBook:
 
     def _count(self, t: dict) -> bool:
         """Pull fills from the broker into the trade (idempotent). Returns True when the entry order is done."""
+        if t.get("entry_pending"):
+            if self.now_fn() < t.get("_next_entry_lookup_ms", 0):
+                return False
+            t["_next_entry_lookup_ms"] = self.now_fn() + 2000
+            o = self.broker.lookup(f"{t['id']}:E")
+            if o is None:
+                sent = t.get("entry_submit_ms") or t.get("created_ms") or 0
+                if self.now_fn() - sent < UNCONFIRMED_GIVE_UP_MS:
+                    t["last_error"] = "Entry status unconfirmed. Check this order in Groww before resuming."
+                    return False
+                # Groww has no order with this reference long after it was sent: the BUY never reached Groww.
+                t["entry_pending"], t["last_error"] = False, None
+                if t["state"] == "entry":
+                    t["state"], t["reason"] = "skipped", "entry never reached Groww (checked by reference)"
+                    self._rec(t, "skipped", reason=t["reason"])
+                else:
+                    self._rec(t, "entry_not_found")
+                return True
+            self._record_entry(t, o, t["entry_limit"])
+            t["last_error"] = None
         entry_done = True
         if t["entry_order"]:
             e = self.broker.get(t["entry_order"])
@@ -296,6 +346,22 @@ class TradeBook:
     def _sync(self, t: dict) -> None:
         """Advance one trade from the broker's view of its orders. Safe to call repeatedly."""
         try:
+            if pending := t.get("pending_sell"):
+                if self.now_fn() < t.get("_next_sell_lookup_ms", 0):
+                    return
+                t["_next_sell_lookup_ms"] = self.now_fn() + 2000
+                o = self.broker.lookup(pending["ref"])
+                if o is None:
+                    if self.now_fn() - (pending.get("ms") or 0) < UNCONFIRMED_GIVE_UP_MS:
+                        t["last_error"] = "Sell order status unconfirmed. Check this order and position in Groww."
+                        return
+                    # Never reached Groww: clear it so the stop / exit is sent again under the same reference
+                    # (Groww refuses a duplicate reference, so a late arrival can never become a second order).
+                    t["pending_sell"], t["last_error"] = None, None
+                    self._rec(t, "sell_not_found", ref=pending["ref"])
+                else:
+                    self._record_sell(t, o)
+                    t["last_error"] = None
             entry_done = self._count(t)
             if t["state"] == "entry":
                 if entry_done and t["filled_qty"] == 0:
@@ -340,20 +406,63 @@ class TradeBook:
             trig = max(trig, tick_up(entry - max(room, 0.0) / t["qty"]))
         n = len(t.setdefault("stop_history", []))
         try:
-            o = self.broker.place(ref=f"{t['id']}:S{n}", instrument=t["instrument"], side="SELL", qty=held, kind="SL_M",
-                                  trigger=trig)
+            self._place_sell(t, ref=f"{t['id']}:S{n}", qty=held, kind="SL_M", trigger=trig)
+        except OrderSubmissionUnknown as e:
+            self._err(t, e)
         except BrokerError as e:
             self._err(t, e)
             t["stop_failures"] = t.get("stop_failures", 0) + 1
             if t["stop_failures"] >= STOP_ATTEMPTS:
                 self._stop_failure(t, f"stop could not be placed after {STOP_ATTEMPTS} attempts")
+
+    def _place_sell(self, t: dict, *, ref: str, qty: int, kind: str, trigger: float | None = None) -> None:
+        if self.name == "real" and hasattr(self.broker, "lookup"):
+            t["pending_sell"] = {"ref": ref, "ms": self.now_fn()}
+            self._rec(t, "sell_submitting", ref=ref, qty=qty, kind=kind, trigger=trigger)
+            if self.persist_intent:
+                try:
+                    self.persist_intent(t)
+                except Exception as e:  # noqa: BLE001 - still protect or close held positions during a DB outage
+                    self.log(f"[real] sell intent saved to the local journal only: {type(e).__name__}")
+        try:
+            o = self.broker.place(ref=ref, instrument=t["instrument"], side="SELL", qty=qty, kind=kind, trigger=trigger)
+        except OrderSubmissionUnknown:
+            raise
+        except BrokerError:
+            if t.get("pending_sell"):
+                t["pending_sell"] = None
+                self._rec(t, "sell_not_submitted", ref=ref)
+            raise
+        self._record_sell(t, o)
+
+    def _record_sell(self, t: dict, o) -> None:
+        if t.get("pending_sell"):
+            t["pending_sell"] = None
+        if o.kind == "SL_M":
+            t["stop_failures"] = 0
+            t.setdefault("stop_history", []).append(o.id)
+            t["stop_order"] = o.id
+            self._rec(t, "stop_placed", trigger=o.trigger, qty=o.qty, order=o.to_json())
+            if o.status == REJECTED:
+                self._stop_failure(t, f"broker rejected the stop: {o.reason}")
+        else:
+            t["exit_orders"].append(o.id)
+            self.orders_today += 1
+            t["_exit_sent_ms"] = self.now_fn()
+            self._rec(t, "exit_sent", qty=o.qty, order=o.to_json())
+            if self.name == "real":
+                self._exit_outcome(t, o)
+
+    def _exit_outcome(self, t: dict, o) -> None:
+        """Real only: a rejected exit is retried after a pause instead of every cycle; repeated rejections alert."""
+        if o.status != REJECTED:
+            t["exit_rejects"] = 0
             return
-        t["stop_failures"] = 0
-        t["stop_history"].append(o.id)
-        t["stop_order"] = o.id
-        self._rec(t, "stop_placed", trigger=trig, qty=held, order=o.to_json())
-        if o.status == REJECTED:
-            self._stop_failure(t, f"broker rejected the stop: {o.reason}")
+        n = t["exit_rejects"] = t.get("exit_rejects", 0) + 1
+        t["_next_exit_ms"] = self.now_fn() + EXIT_REJECT_BACKOFF_MS * min(n, 6)
+        t["last_error"] = f"exit rejected by the broker: {o.reason}"
+        if n == EXIT_REJECT_ALERT:
+            self.stop_failed = f"{n} exit orders rejected ({o.reason}) - close this position in the Groww app"
 
     def _stop_failure(self, t: dict, why: str) -> None:
         """A position without a protective stop is closed at once; the hub then stops real trading for the day."""
@@ -363,6 +472,8 @@ class TradeBook:
         self._rec(t, "stop_failed", reason=why)
 
     def _advance_exit(self, t: dict) -> None:
+        if t.get("entry_pending"):
+            return
         if t["entry_order"]:
             e = self.broker.get(t["entry_order"])
             if e.status == OPEN:
@@ -377,17 +488,23 @@ class TradeBook:
                 s = self.broker.get(s.id)
                 if s.status == OPEN:
                     return                              # cancel not confirmed yet: never sell while the stop is live
-        if any(self.broker.get(o).status == OPEN for o in t["exit_orders"]):
+                if self.name == "real":
+                    self._count(t)                     # the stop may have filled while cancellation was pending
+        working = [o for o in t["exit_orders"] if self.broker.get(o).status == OPEN]
+        if working:
+            if self.name == "real" and self.now_fn() - t.get("_exit_sent_ms", self.now_fn()) >= EXIT_REPRICE_MS:
+                for oid in working:                     # not filled at its price: cancel, then send again next cycle
+                    self.broker.cancel(oid)
+                self._count(t)
             return
+        if self.name == "real" and self.now_fn() < t.get("_next_exit_ms", 0):
+            return                                      # the last exit was rejected: wait before trying again
         held = self.held(t)
         held = min(held, max(0, self.broker.position(t["instrument"])))
         if held <= 0:
             return
         n = len(t["exit_orders"])
-        o = self.broker.place(ref=f"{t['id']}:X{n}", instrument=t["instrument"], side="SELL", qty=held, kind="MARKET")
-        t["exit_orders"].append(o.id)
-        self.orders_today += 1
-        self._rec(t, "exit_sent", qty=held, order=o.to_json())
+        self._place_sell(t, ref=f"{t['id']}:X{n}", qty=held, kind="MARKET")
 
     def _finish(self, t: dict) -> None:
         t["state"], t["closed_ms"] = "closed", self.now_fn()

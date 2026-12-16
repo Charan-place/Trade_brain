@@ -11,9 +11,9 @@ from tbrain.execution.broker import CANCELLED, FILLED, OPEN, REJECTED, BrokerErr
 from tbrain.orderserver.signing import Verifier, headers, sign
 
 NIFTY = {"exchange": "NSE", "exchange_token": "35003", "trading_symbol": "NIFTY26OCT22600PE", "instrument_type": "PE",
-         "strike_price": "22600", "expiry_date": "2026-10-27", "lot_size": "65", "freeze_quantity": "1800"}
+         "strike_price": "22600", "expiry_date": "2026-10-27", "lot_size": "65", "freeze_quantity": "1800", "tick_size": "0.05"}
 SENSEX = {"exchange": "BSE", "exchange_token": "868062", "trading_symbol": "SENSEX26OCT73600PE", "instrument_type": "PE",
-          "strike_price": "73600", "expiry_date": "2026-10-29", "lot_size": "20", "freeze_quantity": "1000"}
+          "strike_price": "73600", "expiry_date": "2026-10-29", "lot_size": "20", "freeze_quantity": "1000", "tick_size": "0.05"}
 
 
 
@@ -36,7 +36,7 @@ class FakeGroww:
     """Same surface as growwapi.GrowwAPI for what we use."""
     EXCHANGE_NSE, EXCHANGE_BSE = "NSE", "BSE"
     SEGMENT_FNO, PRODUCT_MIS, VALIDITY_DAY = "FNO", "MIS", "DAY"
-    ORDER_TYPE_LIMIT, ORDER_TYPE_MARKET, ORDER_TYPE_STOP_LOSS_MARKET = "LIMIT", "MARKET", "SL_M"
+    ORDER_TYPE_LIMIT, ORDER_TYPE_MARKET, ORDER_TYPE_STOP_LOSS = "LIMIT", "MARKET", "SL"
     TRANSACTION_TYPE_BUY, TRANSACTION_TYPE_SELL = "BUY", "SELL"
     ids = itertools.count(1)
 
@@ -80,11 +80,13 @@ class FakeGroww:
             raise TimeoutError("read timed out")
         if self.reject:
             return {"remark": self.reject, "order_status": "REJECTED"}
+        if order_reference_id in self.by_ref:      # real Groww: {"status":"FAILURE","error":{"code":"GA007",...}}
+            raise GrowwAPIException("Duplicate order reference id", "GA007")
         oid = f"GMK{next(self.ids)}"
-        o = {"groww_order_id": oid, "order_status": "TRIGGER_PENDING" if order_type == "SL_M" else "OPEN",
+        o = {"groww_order_id": oid, "order_status": "TRIGGER_PENDING" if order_type == "SL" else "OPEN",
              "quantity": quantity, "filled_quantity": 0, "average_fill_price": None, "price": price,
              "trigger_price": trigger_price, "order_type": order_type, "transaction_type": transaction_type,
-             "trading_symbol": trading_symbol, "order_reference_id": order_reference_id, "remark": "ok"}
+             "trading_symbol": trading_symbol, "exchange": exchange, "order_reference_id": order_reference_id, "remark": "ok"}
         self.orders[oid] = o; self.by_ref[order_reference_id] = oid
         self._fill(o)
         if self.lose_reply:
@@ -94,7 +96,9 @@ class FakeGroww:
 
     def get_order_status_by_reference(self, segment, order_reference_id, timeout=None):
         if order_reference_id not in self.by_ref:
-            raise GrowwAPINotFoundException()  # what real growwapi does: HTTP 404 -> exception, never an empty payload
+            # Real Groww answers {"status":"FAILURE","error":{"code":"GA004","message":"Requested entity does not
+            # exist"}}; growwapi reads the FAILURE body first, so it raises GrowwAPIException with code "GA004".
+            raise GrowwAPIException("Requested entity does not exist", "GA004")
         o = self.orders[self.by_ref[order_reference_id]]
         return {"status": "SUCCESS", "payload": {"groww_order_id": o["groww_order_id"], "order_status": o["order_status"]}}
 
@@ -127,6 +131,9 @@ class FakeGroww:
     def get_quote(self, trading_symbol, exchange, segment, timeout=None):
         return {"status": "SUCCESS", "payload": {"bid_price": self.bid, "offer_price": self.ask, "last_price": (self.bid + self.ask) / 2}}
 
+    def get_user_profile(self, timeout=None):
+        return {"ucc": "123456", "active_segments": ["FNO"], "nse_enabled": True, "bse_enabled": False}
+
 
 def gb(fake=None):
     fake = fake or FakeGroww()
@@ -153,10 +160,34 @@ def test_place_fill_cancel_modify_and_status_mapping():
     assert o.status == FILLED and o.filled_qty == 65 and o.avg_price == 100.0
     s = b.place(ref="real:c1:S0", instrument="NSE_FO|35003", side="SELL", qty=65, kind="SL_M", trigger=80.0)
     assert s.status == OPEN and f.orders[s.id]["order_status"] == "TRIGGER_PENDING"
+    assert f.calls[-1] == ("place", "SL", "SELL", 65, 79.95, 80.0)
     assert b.modify(s.id, trigger=90.0).trigger == 90.0
+    assert f.orders[s.id]["price"] == 89.95
     assert b.cancel(s.id).status == CANCELLED
     assert b.position("NSE_FO|35003") == 65 and b.funds() == 50000.0
     assert b.quote("NSE_FO|35003") == {"bp1": 99.6, "ap1": 100.0, "ltp": 99.8}
+
+
+def test_connect_checks_account_and_exchange_before_accepting_session():
+    fake = FakeGroww()
+    b = GrowwBroker(lambda tok: fake, instruments=[NIFTY, SENSEX], expected_ucc="999999")
+    with pytest.raises(BrokerError, match="client code"):
+        b.connect("tok")
+    assert not b.connected
+    b = GrowwBroker(lambda tok: fake, instruments=[NIFTY, SENSEX], expected_ucc="123456")
+    b.connect("tok")
+    assert b.connected
+    with pytest.raises(BrokerError, match="exchange is not enabled"):
+        b.place(ref="real:bse:E", instrument="BSE_FO|868062", side="BUY", qty=20, kind="LIMIT", price=100)
+
+
+def test_restarted_order_server_can_read_and_cancel_existing_stop():
+    b, fake = gb()
+    stop = b.place(ref="real:restart:S0", instrument="NSE_FO|35003", side="SELL", qty=65, kind="SL_M", trigger=80)
+    restarted, _ = gb(fake)
+    restored = restarted.get(stop.id)
+    assert restored.instrument == stop.instrument and restored.qty == stop.qty and restored.trigger == stop.trigger
+    assert restarted.cancel(stop.id).status == CANCELLED
 
 
 def test_lost_reply_is_recovered_by_reference_never_duplicated():
@@ -305,7 +336,7 @@ def test_hub_runs_real_orders_on_its_own_thread_via_the_order_server():
             h.on_step(clock[0], {"NIFTY": {"quotes": quotes}}); time.sleep(0.1)
         assert h.snapshot()["real"]["trades"]["c1"]["state"] == "open"
         assert fake.pos["NIFTY26OCT22600PE"] == 65
-        stops = [o for o in fake.orders.values() if o["order_type"] == "SL_M"]
+        stops = [o for o in fake.orders.values() if o["order_type"] == "SL"]
         assert len(stops) == 1 and stops[0]["order_status"] == "TRIGGER_PENDING"
         fake.bid = 104.0
         h.on_event("close", dict(call, outcome="T2"))
@@ -317,3 +348,209 @@ def test_hub_runs_real_orders_on_its_own_thread_via_the_order_server():
         assert r["pnl"] == pytest.approx((104.0 - 100.0) * 65 - real_cost_per_lot(100.0, 104.0, 65), abs=0.01)
     finally:
         h.stop()
+
+
+def test_real_book_recovers_lost_entry_reply_without_sending_another_buy(tmp_path):
+    from tbrain.execution.book import TradeBook
+
+    rb, _, fake, _ = _stack()
+    rb.connect()
+    fake.lose_reply = 1
+    call = {"id": "lost", "instrument_key": "NSE_FO|35003", "lot": 65, "entry": 100.0, "p_sl": 90.0}
+    book = TradeBook("real", rb, store_dir=tmp_path)
+    assert book.on_issue(call)["entry_pending"] is True
+    restarted = TradeBook("real", rb, store_dir=tmp_path)
+    restarted.tick()
+    trade = restarted.trades["real:lost"]
+    assert trade["state"] == "open" and trade["filled_qty"] == 65 and trade["stop_order"]
+    assert [c[2] for c in fake.calls if c[0] == "place"] == ["BUY", "SELL"]
+
+
+def test_real_entry_requires_acknowledged_intent_storage():
+    from tbrain.execution.book import TradeBook
+
+    rb, _, fake, _ = _stack()
+    rb.connect()
+
+    def unavailable(trade):
+        assert trade["entry_pending"]
+        raise OSError("Mongo unavailable")
+
+    book = TradeBook("real", rb, persist_intent=unavailable)
+    call = {"id": "store-down", "instrument_key": "NSE_FO|35003", "lot": 65, "entry": 100.0, "p_sl": 90.0}
+    assert book.on_issue(call)["state"] == "skipped"
+    assert not fake.calls
+
+
+def test_real_book_recovers_lost_exit_reply_after_the_position_is_already_flat(tmp_path):
+    from tbrain.execution.book import TradeBook
+
+    rb, _, fake, _ = _stack()
+    rb.connect()
+    call = {"id": "lost-exit", "instrument_key": "NSE_FO|35003", "lot": 65, "entry": 100.0, "p_sl": 90.0}
+    book = TradeBook("real", rb, store_dir=tmp_path)
+    assert book.on_issue(call)["state"] == "open"
+    fake.lose_reply = 1
+    assert book.exit("real:lost-exit", "test exit")["pending_sell"]
+    assert fake.pos[NIFTY["trading_symbol"]] == 0
+    restarted = TradeBook("real", rb, store_dir=tmp_path)
+    restarted.tick()
+    assert restarted.trades["real:lost-exit"]["state"] == "closed"
+    assert [c[1] for c in fake.calls if c[0] == "place"] == ["LIMIT", "SL", "MARKET"]
+
+
+# ---------------------------------------------------------------- Groww error codes, recovery and exits
+
+def test_bare_http_404_on_the_reference_check_also_means_not_found():
+    b, f = gb()
+
+    def not_found(*a, **kw):
+        raise GrowwAPINotFoundException()
+    f.get_order_status_by_reference = not_found
+    o = b.place(ref="real:404:E", instrument="NSE_FO|35003", side="BUY", qty=65, kind="LIMIT", price=100.0)
+    assert o.filled_qty == 65
+
+
+def test_duplicate_reference_reply_returns_the_order_already_at_groww():
+    b, f = gb()
+    first = b.place(ref="real:dup:E", instrument="NSE_FO|35003", side="BUY", qty=65, kind="LIMIT", price=100.0)
+    calls = {"n": 0}
+    real_lookup = f.get_order_status_by_reference
+
+    def stale_then_real(*a, **kw):      # the pre-check misses (e.g. Groww's index lags), the place says GA007
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise GrowwAPIException("Requested entity does not exist", "GA004")
+        return real_lookup(*a, **kw)
+    f.get_order_status_by_reference = stale_then_real
+    again = b.place(ref="real:dup:E", instrument="NSE_FO|35003", side="BUY", qty=65, kind="LIMIT", price=100.0)
+    assert again.id == first.id and len(f.orders) == 1
+
+
+def test_stop_limit_buffer_widens_the_limit_below_the_trigger():
+    fake = FakeGroww()
+    b = GrowwBroker(lambda tok: fake, instruments=[NIFTY], log=lambda *a: None, cache_ms=0, stop_limit_buffer_pct=5)
+    b.connect("tok")
+    b.place(ref="real:buf:S0", instrument="NSE_FO|35003", side="SELL", qty=65, kind="SL_M", trigger=80.0)
+    assert fake.calls[-1] == ("place", "SL", "SELL", 65, 76.0, 80.0)
+
+
+def test_exit_limit_mode_sends_a_protected_limit_under_the_bid():
+    fake = FakeGroww()
+    b = GrowwBroker(lambda tok: fake, instruments=[NIFTY], log=lambda *a: None, cache_ms=0, exit_limit_buffer_pct=3)
+    b.connect("tok")
+    o = b.place(ref="real:lim:X0", instrument="NSE_FO|35003", side="SELL", qty=65, kind="MARKET")
+    assert fake.calls[-1] == ("place", "LIMIT", "SELL", 65, 96.6, None)       # 99.6 * 0.97 = 96.61 -> 96.60
+    assert o.kind == "MARKET"
+
+
+def test_order_server_reads_buffer_settings_and_refuses_nonsense():
+    from tbrain.orderserver.main import build
+    env = {"TBRAIN_ORDER_SERVER_TOKEN": "k" * 40, "GROWW_API_KEY": "a", "GROWW_API_SECRET": "b",
+           "GROWW_EXPECTED_UCC": "123456", "GROWW_STOP_LIMIT_BUFFER_PCT": "2", "GROWW_EXIT_LIMIT_BUFFER_PCT": "3"}
+    _, broker = build(env, rows=[NIFTY], log=lambda *a: None)
+    assert broker.stop_limit_buffer_pct == 2 and broker.exit_limit_buffer_pct == 3
+    with pytest.raises(RuntimeError, match="between 0 and 20"):
+        build(dict(env, GROWW_EXIT_LIMIT_BUFFER_PCT="50"), rows=[NIFTY], log=lambda *a: None)
+
+
+def _clocked_book(rb, tmp_path=None):
+    from tbrain.execution.book import TradeBook
+    clock = [time.time() * 1000]
+    return TradeBook("real", rb, store_dir=tmp_path, now_fn=lambda: clock[0], log=lambda *a: None), clock
+
+
+CALL = {"instrument_key": "NSE_FO|35003", "lot": 65, "entry": 100.0, "p_sl": 90.0}
+
+
+def test_entry_that_never_reached_groww_is_given_up_after_a_minute():
+    rb, _, fake, _ = _stack()
+    rb.connect()
+    fake.fail_place = 1                       # the request died before Groww saw it
+    book, clock = _clocked_book(rb)
+    t = book.on_issue(dict(CALL, id="ghost"))
+    assert t["entry_pending"] and t["state"] == "entry"
+    clock[0] += 30_000; book.tick()
+    assert t["entry_pending"] and t["state"] == "entry"            # still checking by reference
+    clock[0] += 31_000; book.tick()
+    assert not t["entry_pending"] and t["state"] == "skipped" and "never reached" in t["reason"]
+    assert not fake.orders                                            # nothing was ever bought
+
+
+def test_stop_that_never_reached_groww_is_sent_again_under_the_same_reference():
+    rb, _, fake, _ = _stack()
+    rb.connect()
+    book, clock = _clocked_book(rb)
+    fake.fail_place = 0
+    orig = fake.place_order
+
+    def place(*a, **kw):                     # the first SL dies in transit; everything else goes through
+        if kw.get("order_type") == "SL" and not getattr(place, "dropped", False):
+            place.dropped = True
+            raise TimeoutError("lost")
+        return orig(*a, **kw)
+    fake.place_order = place
+    t = book.on_issue(dict(CALL, id="nostop"))
+    assert t["state"] == "open" and t["pending_sell"] and not t["stop_order"]
+    clock[0] += 61_000; book.tick()          # not found by reference -> cleared
+    clock[0] += 1_000; book.tick()           # -> placed again
+    assert t["stop_order"] and not t["pending_sell"]
+    assert sum(o["order_type"] == "SL" for o in fake.orders.values()) == 1
+
+
+def test_rejected_exits_back_off_and_alert_instead_of_spamming_groww():
+    rb, _, fake, _ = _stack()
+    rb.connect()
+    book, clock = _clocked_book(rb)
+    t = book.on_issue(dict(CALL, id="rej"))
+    assert t["state"] == "open"
+    fake.reject = "market orders not allowed"
+    book.exit(t["id"], "test")
+    sent = lambda: sum(c[0] == "place" and c[2] == "SELL" and c[1] != "SL" for c in fake.calls)
+    assert sent() == 1 and t["exit_rejects"] == 1
+    for _ in range(5):                       # five quick cycles: no new attempt during the pause
+        clock[0] += 1_000; book.tick()
+    assert sent() == 1
+    clock[0] += 10_000; book.tick()
+    assert sent() == 2
+    clock[0] += 25_000; book.tick()
+    assert sent() == 3 and book.stop_failed and "rejected" in book.stop_failed
+    fake.reject = None
+    clock[0] += 35_000; book.tick()
+    assert t["state"] == "closed" and fake.pos[NIFTY["trading_symbol"]] == 0
+
+
+def test_unfilled_exit_limit_is_cancelled_and_repriced():
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    from tbrain.brokers.remote import RemoteBroker
+    from tbrain.orderserver.app import create_order_app
+    fake = FakeGroww()
+    g = GrowwBroker(lambda tok: fake, instruments=[NIFTY], log=lambda *a: None, cache_ms=0, exit_limit_buffer_pct=1)
+    rb = RemoteBroker("http://testserver", "k" * 40,
+                      client=TestClient(create_order_app(g, "k" * 40, login=lambda: "tok", log=lambda *a: None)))
+    rb.connect()
+    book, clock = _clocked_book(rb)
+    t = book.on_issue(dict(CALL, id="reprice"))
+    orig_fill = fake._fill
+
+    hold = [True]
+
+    def fill(o):                             # SELL LIMITs fill only when released and the bid is at/above them
+        if o["transaction_type"] == "SELL" and o["order_type"] == "LIMIT" and o["order_status"] == "OPEN":
+            if not hold[0] and fake.bid >= o["price"]:
+                q = o["quantity"] - o["filled_quantity"]
+                o.update(average_fill_price=fake.bid, filled_quantity=o["quantity"], order_status="EXECUTED")
+                fake.pos[o["trading_symbol"]] -= q
+            return
+        orig_fill(o)
+    fake._fill = fill
+    book.exit(t["id"], "test")
+    first = t["exit_orders"][0]
+    clock[0] += 4_000; book.tick()
+    assert fake.orders[first]["order_status"] == "OPEN"            # still inside its fill window
+    fake.bid, hold[0] = 90.0, False          # price ran away below our protected limit
+    clock[0] += 5_000; book.tick()
+    assert fake.orders[first]["order_status"] == "CANCELLED"
+    clock[0] += 1_000; book.tick()
+    assert t["state"] == "closed" and len(t["exit_orders"]) == 2 and fake.pos[NIFTY["trading_symbol"]] == 0

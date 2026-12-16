@@ -228,6 +228,13 @@ class MongoSink:
         except Exception as e:  # noqa: BLE001
             self._err(e)
 
+    def persist_exec_intent(self, trade: dict) -> None:
+        """Commit the pre-order snapshot independently of queued execution history updates."""
+        self.db.exec_trades.update_one(
+            {"_id": trade["id"]},
+            {"$set": {"submission_checkpoint": clean(trade)},
+             "$setOnInsert": {"owner": self.owner, "book": trade["book"]}}, upsert=True)
+
     def on_snapshot(self, snap: dict) -> None:
         """Store one feature doc per underlying per minute (first snapshot after each minute boundary)."""
         try:

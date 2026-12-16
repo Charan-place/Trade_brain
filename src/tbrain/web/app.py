@@ -14,7 +14,6 @@ Routes
 Access: a Google account is let in if its verified email is in TBRAIN_ALLOWED_EMAILS ("*" = any verified Google
 account) OR has status "approved" in the `access` Mongo collection. Anyone else who signs in lands on
 /request-access and a pending row is created in `access` for the owner to approve from /admin/access.
-Signal-only: nothing here can place an order.
 """
 from __future__ import annotations
 
@@ -212,6 +211,8 @@ def create_app(s, *, state_source=None, db=None, tokens=None, oauth=None, on_ups
     """Build the app. Dependencies are injectable so tests can run without Google, Mongo or Modal."""
     if not s.session_secret:
         raise RuntimeError("TBRAIN_SESSION_SECRET is not set")
+    if s.private_owner:
+        s.require_private_owner()
     if order_broker_factory is None:
         order_broker_factory = s.order_broker
     if settings_store is None:
@@ -248,6 +249,8 @@ def create_app(s, *, state_source=None, db=None, tokens=None, oauth=None, on_ups
         return resp
 
     def is_approved(email: str) -> bool:
+        if s.private_owner:
+            return email == s.owner_email
         if email_allowed(email, True, s.allowed_emails):
             return True
         if db is None:
@@ -293,7 +296,7 @@ def create_app(s, *, state_source=None, db=None, tokens=None, oauth=None, on_ups
         if not user(request):
             err = request.session.pop("flash", "")
             return HTMLResponse(SIGNIN_HTML.replace("__ERR__", f'<div class="err">{err}</div>' if err else ""))
-        html = (STATIC / "index.html").read_text()
+        html = (STATIC / "index.html").read_text(encoding="utf-8")
         return HTMLResponse(html.replace("</body>", ACCOUNT_BAR + "</body>"), headers={"Cache-Control": "no-store"})
 
     @app.get("/login")
@@ -325,6 +328,9 @@ def create_app(s, *, state_source=None, db=None, tokens=None, oauth=None, on_ups
                 pass
         if not is_approved(email):
             request.session.clear()
+            if s.private_owner:
+                request.session["flash"] = "This dashboard is restricted to its owner."
+                return RedirectResponse("/", status_code=303)
             if db is not None:
                 try:
                     db.access.update_one({"_id": email}, {"$setOnInsert": access_doc(email, name)}, upsert=True)
