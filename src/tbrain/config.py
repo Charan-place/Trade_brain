@@ -59,6 +59,31 @@ def _int(env: dict[str, str], key: str, default: int) -> int:
         return default
 
 
+def _real_broker(e: dict) -> str:
+    v = (e.get("TBRAIN_REAL_BROKER", "") or "groww").strip().lower()
+    if v not in ("groww", "upstox"):
+        raise RuntimeError("TBRAIN_REAL_BROKER must be groww or upstox")
+    return v
+
+
+def _pct(e: dict, name: str, default: float, lo: float, hi: float) -> float:
+    raw = (e.get(name, "") or "").strip()
+    try:
+        v = float(raw) if raw else default
+    except ValueError:
+        raise RuntimeError(f"{name} must be a number") from None
+    if not lo <= v <= hi:
+        raise RuntimeError(f"{name} must be between {lo:g} and {hi:g}")
+    return v
+
+
+def _market_protection(e: dict) -> int:
+    v = int(_pct(e, "UPSTOX_MARKET_PROTECTION", -1, -1, 25))
+    if v == 0:
+        raise RuntimeError("UPSTOX_MARKET_PROTECTION=0 is refused by the exchange for API market orders; use -1 or 1-25")
+    return v
+
+
 def _order_server_cert(e: dict) -> str:
     """The order server's pinned certificate: TBRAIN_ORDER_SERVER_CERT (PEM, newlines may be written as \\n) or,
     on a VM, TBRAIN_ORDER_SERVER_CERT_FILE (path to the PEM file)."""
@@ -115,6 +140,12 @@ class Settings:
     real_max_price_gap_pct: float = 1.0
     real_safety_stop_r: float = 2.0
     real_entry_timeout_s: float = 20.0
+    # Which broker takes real orders: "groww" (static-IP order server below) or "upstox" (the same Upstox login as
+    # the market data; free API; orders accepted only from the static IP registered on the Upstox app).
+    real_broker: str = "groww"
+    real_stop_limit_buffer_pct: float = 0.0   # upstox: stop-limit room below the trigger in % (0 = one tick)
+    upstox_market_protection: int = -1        # upstox: MARKET exits' price protection (-1 = automatic, 1-25 = %)
+    upstox_static_ip: str = ""                # upstox: this server's IP; Connect checks it is registered on the app
     # Static-IP order server (Phase 2). Empty URL = no real broker (real leg is skipped, paper still runs).
     order_server_url: str = ""
     order_server_token: str = field(default="", repr=False)
@@ -137,8 +168,20 @@ class Settings:
             raise RuntimeError("Set TBRAIN_OWNER_EMAIL and TBRAIN_ALLOWED_EMAILS to the same single email")
         self.private_owner = True
 
-    def order_broker(self, timeout: float = 10.0):
-        """RemoteBroker for the static-IP order server, or None when it is not configured."""
+    def order_broker(self, timeout: float = 10.0, token_provider=None):
+        """The real-money broker: UpstoxBroker (TBRAIN_REAL_BROKER=upstox) or RemoteBroker for the static-IP Groww
+        order server; None when Groww is selected but its order server is not configured.
+
+        token_provider() -> today's Upstox token (hosted: the token store); defaults to the local .secrets file."""
+        if self.real_broker == "upstox":
+            from tbrain.brokers.upstox.orders import UpstoxBroker
+            if token_provider is None:
+                from tbrain.brokers.upstox import auth
+
+                def token_provider():
+                    return auth.get_token(self) or ""
+            return UpstoxBroker(token_provider, timeout=timeout, stop_limit_buffer_pct=self.real_stop_limit_buffer_pct,
+                                market_protection=self.upstox_market_protection, expected_ip=self.upstox_static_ip)
         if not (self.order_server_url and self.order_server_token):
             return None
         from tbrain.brokers.remote import RemoteBroker
@@ -193,6 +236,10 @@ class Settings:
             real_max_price_gap_pct=float(e.get("TBRAIN_REAL_MAX_PRICE_GAP_PCT", 1.0)),
             real_safety_stop_r=float(e.get("TBRAIN_REAL_SAFETY_STOP_R", 2.0)),
             real_entry_timeout_s=float(e.get("TBRAIN_REAL_ENTRY_TIMEOUT_S", 20)),
+            real_broker=_real_broker(e),
+            real_stop_limit_buffer_pct=_pct(e, "TBRAIN_REAL_STOP_LIMIT_BUFFER_PCT", 0.0, 0, 20),
+            upstox_market_protection=_market_protection(e),
+            upstox_static_ip=e.get("UPSTOX_STATIC_IP", "").strip(),
             order_server_url=e.get("TBRAIN_ORDER_SERVER_URL", "").rstrip("/"),
             order_server_token=e.get("TBRAIN_ORDER_SERVER_TOKEN", ""),
             order_server_cert=_order_server_cert(e),

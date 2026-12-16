@@ -323,3 +323,16 @@ def test_single_vm_local_state_is_shared_between_processes(tmp_path):
     assert DictSettings(writer).get_real()["on"] is True
     assert reader.get("missing") is None
     assert not list((tmp_path / "st").glob("*.tmp"))
+
+
+def test_upstox_real_broker_card_follows_the_owners_upstox_login():
+    c, s, db, tokens, _ = _client()
+    s.real_broker = "upstox"
+    c2 = TestClient(create_app(s, state_source=MemState(), db=db, tokens=tokens, oauth=FakeOAuth(),
+                               settings_store=__import__("tbrain.runtime_settings", fromlist=["DictSettings"]).DictSettings({})))
+    c2.get("/login")
+    st = c2.get("/api/real").json()["status"]
+    assert st["broker"] == "upstox" and st["connected"] is False and "upstox" in st["note"].lower()
+    tokens.save(OWNER, "t0k")
+    st = c2.get("/api/real").json()["status"]
+    assert st["broker"] == "upstox" and st["connected"] is True

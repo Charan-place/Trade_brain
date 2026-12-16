@@ -76,8 +76,8 @@ def current_state(s: Settings, force_demo: bool = False) -> dict:
             "signals": {"status": "observing", "calls": [], "reason": "No data yet", "scoreboard": {"calls": 0}}}
 
 
-def offline_real_status(s, store) -> dict:
-    """Real-money card data when the brain is not running (weekend, before 09:00): switch, cap, Groww connection."""
+def offline_real_status(s, store, broker_factory=None) -> dict:
+    """Real-money card data when the brain is not running (weekend, before 09:00): switch, cap, broker connection."""
     from tbrain.execution.hub import CONFIRM_PHRASE
     r = store.get_real() if store else {}
     st = {"on": bool(r.get("on")), "why_off": r.get("why_off"), "connected": False, "broker": None, "configured": False,
@@ -89,12 +89,23 @@ def offline_real_status(s, store) -> dict:
     except Exception:  # noqa: BLE001
         st["halted"] = "stop state unreadable - new entries are refused"
     try:
-        rb = s.order_broker(timeout=3.0)
+        rb = broker_factory() if broker_factory else s.order_broker(timeout=3.0)
     except Exception as e:  # noqa: BLE001
-        rb, st["note"] = None, f"order server settings are invalid: {e}"[:200]
+        rb, st["note"] = None, f"real-money broker settings are invalid: {e}"[:200]
     if rb is None:
         st["note"] = st["note"] or "order server is not set up yet (TBRAIN_ORDER_SERVER_URL / _TOKEN)"
         return st
+    st["configured"], st["broker"] = True, getattr(rb, "name", "groww")
+    if not hasattr(rb, "_call"):                      # Upstox: connected = today's Upstox login exists
+        st["connected"] = bool(rb.connected)
+        if not st["connected"]:
+            st["note"] = "connect Upstox first - the same login places the real orders"
+        return st
+    try:
+        st["connected"] = bool(rb._call("GET", "/status").get("connected"))  # direct call: keep the error text
+    except Exception as e:  # noqa: BLE001
+        st["note"] = f"order server not reachable: {e}"[:200]
+    return st
     st["configured"], st["broker"] = True, "groww"
     try:
         st["connected"] = bool(rb._call("GET", "/status").get("connected"))  # direct call: keep the error text

@@ -1,31 +1,56 @@
-# Deploy Trade Brain with real Groww trading
+# Deploy Trade Brain with real trading (Upstox or Groww)
 
 Each account holder (you, your friend) gets a fully separate deployment: their own dashboard URL, Google login,
-Upstox data connection, Groww account, risk settings, database and trade history. Nothing is shared, so one
+Upstox data connection, broker account, risk settings, database and trade history. Nothing is shared, so one
 person's settings, stops or outages never touch the other's money.
 
-Why separate deployments: Groww only accepts orders from a whitelisted **static IPv4**, and the exchange rules allow
-one client per IP (family members excepted). Each person should operate their own deployment on their own IP.
-[Groww static IP setup](https://groww.in/blog/static-ip-api-trading-setup) ·
-[NSE retail algo norms](https://groww.in/blog/nse-issues-new-compliance-norms-for-retail-algo-trading)
+## Choose the broker for real orders
+
+| | **Upstox (recommended)** | Groww |
+|---|---|---|
+| API cost | Free | ₹499/month + GST |
+| Login | The same daily *Connect Upstox* that feeds the data | A second daily approval on Groww + *Connect Groww* |
+| Extra software | None (orders go straight from the recorder) | The Groww order server on the VM |
+| Static IP | Register the VM's IP on the Upstox app (*My Apps → Static IPs*) | Whitelist the VM's IP on Groww |
+| Setting | `TBRAIN_REAL_BROKER=upstox` | `TBRAIN_REAL_BROKER=groww` (default) |
+
+Every Indian broker now accepts API orders only from a registered static IP (SEBI retail-algo framework, in force
+since 1 April 2026), and one IP serves one client (family members excepted), so each person runs their own VM.
+On Upstox, changing the registered IP is allowed once a week and logs the app out (connect Upstox again).
+[Upstox static IPs](https://upstox.com/developer/api-documentation/get-app-static-ips/) ·
+[Upstox rate limits](https://upstox.com/developer/api-documentation/rate-limiting/) ·
+[Groww static IP setup](https://groww.in/blog/static-ip-api-trading-setup)
 
 How real trading follows paper: every call of the mode selected on the dashboard is traded by the Paper book. When
-**Real money** is on and Groww is connected, the same call is also sent to Groww (limit BUY at the ask, capped at the
-top of the entry zone), protected by a stop-limit SELL resting at Groww, and closed when the signal closes, at 15:20,
-on the daily loss cap, or when you press Exit/Stop. Real can still skip a call that paper takes: price gap > 1 %
-between Groww and Upstox, not enough margin, loss cap, max open trades, or no Approve click in 45 s while
+**Real money** is on and the broker is connected, the same call is also sent to the broker (limit BUY at the ask,
+capped at the top of the entry zone), protected by a stop-limit SELL resting at the broker, and closed when the signal
+closes, at 15:20, on the daily loss cap, or when you press Exit/Stop. Real can still skip a call that paper takes:
+price gap > 1 %, not enough margin, loss cap, max open trades, or no Approve click in 45 s while
 `TBRAIN_REAL_CONFIRM_EACH=1`.
+
+## Upstox: what is different
+
+* Install with `bash deploy/vm_setup.sh <domain> upstox` (the default). No order server is installed.
+* On the Upstox developer app: redirect URL `https://<domain>/upstox/callback` and **Static IPs → primary IP = the
+  VM's static IP**. `UPSTOX_STATIC_IP` in `app.env` is filled with the VM's current public IP; check it is the static IP.
+* Daily: **Connect Upstox** (data + orders), then on the real-money card **Connect Upstox** checks F&O access and the
+  registered IP. Then switch Real money on. There is no second broker login.
+* Exits are MARKET orders with Upstox's automatic market protection (`UPSTOX_MARKET_PROTECTION=-1`; 1–25 = a fixed %).
+  Protective stops are stop-limit (SL) orders; `TBRAIN_REAL_STOP_LIMIT_BUFFER_PCT` gives them room below the trigger.
+* An order refused for the static IP shows Upstox's code on the trade: `UDAPI1154` = the IP is not registered.
+
+The Groww-specific steps below (Groww account, order server `.env`, Connect Groww) are skipped for Upstox.
 
 ---
 
 ## Option A (recommended): one Mumbai VM per person
 
-Everything on one machine: dashboard + recorder + Groww order server, HTTPS by Caddy, no Modal.
+Everything on one machine: dashboard + recorder (+ Groww order server when Groww), HTTPS by Caddy, no Modal.
 
 | | |
 |---|---|
 | Cost | Lightsail 2 GB (Mumbai, static IPv4 included) $12/month per person, first 3 months free on new accounts. A 1 GB $7 plan may work (2 GB swap is set up); watch memory in a paper session first. |
-| Plus | Groww Trading API ₹499/month + GST per account. MongoDB Atlas M0 free. A domain (~₹100–900/year) or a free DuckDNS name. |
+| Plus | Upstox API free; Groww Trading API ₹499/month + GST per account if you use Groww. MongoDB Atlas M0 free. A domain (~₹100–900/year) or a free DuckDNS name. |
 
 ### One-time setup (per person)
 

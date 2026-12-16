@@ -22,8 +22,8 @@ from tbrain.timeutil import IST
 
 ACTIVE = ("approval", "entry", "open", "exiting")
 STOP_ATTEMPTS = 3
-# Real only. An order whose submission was not confirmed and that Groww still does not know by its reference this
-# long after it was sent never reached Groww: give up on it (entry) or send it again under the same reference (sell).
+# Real only. An order whose submission was not confirmed and that the broker still does not know by its reference
+# this long after it was sent never reached the broker: give up on it (entry) or send it again under the same reference (sell).
 UNCONFIRMED_GIVE_UP_MS = 60_000
 EXIT_REPRICE_MS = 8_000          # an exit order still working after this long is cancelled and sent again at a fresh price
 EXIT_REJECT_BACKOFF_MS = 10_000  # wait between exit attempts after the broker rejected one
@@ -304,12 +304,12 @@ class TradeBook:
             if o is None:
                 sent = t.get("entry_submit_ms") or t.get("created_ms") or 0
                 if self.now_fn() - sent < UNCONFIRMED_GIVE_UP_MS:
-                    t["last_error"] = "Entry status unconfirmed. Check this order in Groww before resuming."
+                    t["last_error"] = "Entry status unconfirmed. Check this order in your broker app before resuming."
                     return False
-                # Groww has no order with this reference long after it was sent: the BUY never reached Groww.
+                # The broker has no order with this reference long after it was sent: the BUY never reached it.
                 t["entry_pending"], t["last_error"] = False, None
                 if t["state"] == "entry":
-                    t["state"], t["reason"] = "skipped", "entry never reached Groww (checked by reference)"
+                    t["state"], t["reason"] = "skipped", "entry never reached the broker (checked by reference)"
                     self._rec(t, "skipped", reason=t["reason"])
                 else:
                     self._rec(t, "entry_not_found")
@@ -353,10 +353,10 @@ class TradeBook:
                 o = self.broker.lookup(pending["ref"])
                 if o is None:
                     if self.now_fn() - (pending.get("ms") or 0) < UNCONFIRMED_GIVE_UP_MS:
-                        t["last_error"] = "Sell order status unconfirmed. Check this order and position in Groww."
+                        t["last_error"] = "Sell order status unconfirmed. Check this order and position in your broker app."
                         return
-                    # Never reached Groww: clear it so the stop / exit is sent again under the same reference
-                    # (Groww refuses a duplicate reference, so a late arrival can never become a second order).
+                    # Never reached the broker: clear it so the stop / exit is sent again under the same reference
+                    # (place() looks the reference up first, so a late arrival is adopted, never doubled).
                     t["pending_sell"], t["last_error"] = None, None
                     self._rec(t, "sell_not_found", ref=pending["ref"])
                 else:
@@ -462,7 +462,7 @@ class TradeBook:
         t["_next_exit_ms"] = self.now_fn() + EXIT_REJECT_BACKOFF_MS * min(n, 6)
         t["last_error"] = f"exit rejected by the broker: {o.reason}"
         if n == EXIT_REJECT_ALERT:
-            self.stop_failed = f"{n} exit orders rejected ({o.reason}) - close this position in the Groww app"
+            self.stop_failed = f"{n} exit orders rejected ({o.reason}) - close this position in your broker app"
 
     def _stop_failure(self, t: dict, why: str) -> None:
         """A position without a protective stop is closed at once; the hub then stops real trading for the day."""

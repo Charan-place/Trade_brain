@@ -213,8 +213,6 @@ def create_app(s, *, state_source=None, db=None, tokens=None, oauth=None, on_ups
         raise RuntimeError("TBRAIN_SESSION_SECRET is not set")
     if s.private_owner:
         s.require_private_owner()
-    if order_broker_factory is None:
-        order_broker_factory = s.order_broker
     if settings_store is None:
         from tbrain.runtime_settings import FileSettings
         settings_store = FileSettings(s.data_dir / "live" / "settings.json")
@@ -227,6 +225,13 @@ def create_app(s, *, state_source=None, db=None, tokens=None, oauth=None, on_ups
     if tokens is None and db is not None and s.encryption_key:
         from tbrain.web.tokens import TokenStore
         tokens = TokenStore(db, s.encryption_key)
+    if order_broker_factory is None:
+        if s.real_broker == "upstox":       # real orders ride on the owner's own Upstox login for today
+            def order_broker_factory(timeout: float = 10.0):
+                return s.order_broker(timeout=timeout,
+                                      token_provider=lambda: (tokens.load(s.owner_email) if tokens else None) or "")
+        else:
+            order_broker_factory = s.order_broker
     if oauth is None:
         from authlib.integrations.starlette_client import OAuth
         oauth = OAuth()
@@ -541,7 +546,8 @@ def create_app(s, *, state_source=None, db=None, tokens=None, oauth=None, on_ups
         from tbrain.ui.server import offline_real_status
         return {"real": await asyncio.to_thread(settings_store.get_real),
                 "defaults": {"loss_cap": s.real_daily_loss_cap, "loss_cap_max": s.real_loss_cap_max},
-                "status": await asyncio.to_thread(offline_real_status, s, settings_store)}
+                "status": await asyncio.to_thread(offline_real_status, s, settings_store,
+                                                    order_broker_factory if s.real_broker == "upstox" else None)}
 
     @app.post("/api/real")
     async def real_set(request: Request):
@@ -583,7 +589,7 @@ def create_app(s, *, state_source=None, db=None, tokens=None, oauth=None, on_ups
 
     @app.post("/api/real/connect")
     async def real_connect(request: Request):
-        """Owner: log in to Groww for today through the static-IP order server."""
+        """Owner: connect today's real-money broker (Groww via the static-IP order server, or check Upstox)."""
         u, err = _owner_json(request)
         if err:
             return err

@@ -206,9 +206,9 @@ class Recorder:
             real_enabled = respect_hours and duration_s is None
             if real_enabled and self.real_broker is None:
                 try:
-                    self.real_broker = self.s.order_broker()
+                    self.real_broker = self.s.order_broker(token_provider=self.token_provider)
                 except Exception as e:  # noqa: BLE001 - real money is optional; paper and signals go on
-                    self.log(f"[real] order server not usable: {e!r}")
+                    self.log(f"[real] real-money broker not usable: {e!r}")
             if not real_enabled:
                 self.log("[real] disabled for bounded / --now recorder run; signals and paper tracking remain available")
             self.hub = ExecutionHub(self.s, self.settings_store, log=self.log,

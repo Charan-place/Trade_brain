@@ -358,7 +358,7 @@ class ExecutionHub:
         if not self.real_on:
             return False, self.why_off or "real money is off"
         if any(o.get("entry_pending") or o.get("pending_sell") for o in self.real.open_trades()):
-            return False, "a real order is unconfirmed; check the Groww app"
+            return False, "a real order is unconfirmed; check your broker app"
         cap = self.loss_cap()
         if self.real_net_today() <= -cap:
             return False, f"daily loss cap ₹{cap:,.0f} reached"
@@ -469,7 +469,7 @@ class ExecutionHub:
     def _check_limits(self) -> None:
         if self.real.stop_failed:
             why, self.real.stop_failed = self.real.stop_failed, None
-            self.halt_for_day(f"position could not be protected ({why}) - check the Groww app")
+            self.halt_for_day(f"position could not be protected ({why}) - check your broker app")
         cap = self.loss_cap()
         if (self.real_on or self.real.open_trades()) and self.real_net_today() <= -cap:
             self.halt_for_day(f"daily loss cap ₹{cap:,.0f} reached")
